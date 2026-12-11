@@ -1208,13 +1208,19 @@ func (a *BLETrackingAggregator) sendSystemNotification(p []*BLETracking, send bo
 	return false
 }
 
+type openedEvent struct {
+	opened *BLETracking
+	last   *BLETracking
+	time   time.Time
+}
+
 type BLEGatekeeper struct {
 	g              *Gate
-	RecentlyOpened map[string]*BLETracking
+	RecentlyOpened map[string]*openedEvent
 }
 
 func (k *BLEGatekeeper) init() {
-	k.RecentlyOpened = make(map[string]*BLETracking)
+	k.RecentlyOpened = make(map[string]*openedEvent)
 }
 
 func (k *BLEGatekeeper) checkAndOpen(p []*BLETracking, cfg *config.Config, now time.Time) {
@@ -1224,19 +1230,24 @@ func (k *BLEGatekeeper) checkAndOpen(p []*BLETracking, cfg *config.Config, now t
 func (k *BLEGatekeeper) checkAndOpenFunc(p []*BLETracking, cfg *config.Config, now time.Time,
 	f func(bt *BLETracking, cfg *config.Config) bool) {
 
-	k.cleanRecentlyOpenedLongStanding(cfg, now)
+	k.cleanRecentlyOpenedByTime(cfg, now)
+	toBeClosing := time.Duration(cfg.GateOpeningSec+cfg.GateDwellTimeSec+5) * time.Second
 	for _, bt := range p {
-		if _, ok := k.RecentlyOpened[bt.MAC]; ok {
-			continue
+		// skip recently ev
+		if ev, ok := k.RecentlyOpened[bt.MAC]; ok {
+			if bt.RSSI <= ev.opened.RSSI || now.Sub(ev.time) < toBeClosing {
+				continue
+			}
 		}
 		if f(bt, cfg) {
-			k.RecentlyOpened[bt.MAC] = bt
+			k.RecentlyOpened[bt.MAC] = &openedEvent{opened: bt, last: bt, time: now}
 			break
 		}
 	}
+	// update recently opened
 	for _, bt := range p {
-		if t, ok := k.RecentlyOpened[bt.MAC]; ok && t.Time < bt.Time {
-			k.RecentlyOpened[bt.MAC] = bt
+		if t, ok := k.RecentlyOpened[bt.MAC]; ok && t.last.Time < bt.Time {
+			t.last = bt
 		}
 	}
 }
@@ -1264,9 +1275,6 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 		g.sendSystemNotification(fmt.Sprintf("%s BLE restricted %s %s", bt.timestamp(), phone, u.name()))
 		return false
 	}
-	if time.Since(time.Unix(0, g.lastOpenedTime.Load())) < 71*time.Second {
-		return false
-	}
 	g.openGate(fmt.Sprintf("%s %s", bt.MAC, phone), "")
 	g.sendSystemNotification(fmt.Sprintf("OPENED by BLE: %s (%s)  %s %s", bt.MAC, bt.timestamp(), phone, u.name()))
 	ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (1)"}
@@ -1275,10 +1283,10 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 	return true
 }
 
-func (k *BLEGatekeeper) cleanRecentlyOpenedLongStanding(cfg *config.Config, now time.Time) {
+func (k *BLEGatekeeper) cleanRecentlyOpenedByTime(cfg *config.Config, now time.Time) {
 	BLEResumeAbsenceDuration := time.Duration(cfg.BLEResumeAbsenceDurationSec) * time.Second
-	for mac, bt := range k.RecentlyOpened {
-		if now.Sub(bt.AsTime()) >= BLEResumeAbsenceDuration {
+	for mac, ev := range k.RecentlyOpened {
+		if now.Sub(ev.last.AsTime()) >= BLEResumeAbsenceDuration {
 			delete(k.RecentlyOpened, mac)
 		}
 	}
@@ -1515,11 +1523,6 @@ Loop:
 			}
 
 		case t := <-g.openedEvets:
-			//g.openCommandTime.Store(time.Now().Unix())
-			if time.Since(g.lastOpenedNotification) < 71*time.Second {
-				Logger.Debugf("gate opened %s", t.timestampSent())
-				continue
-			}
 			now := time.Now()
 			g.lastOpenedNotification = now
 			g.updateLastOpenedTime(now)

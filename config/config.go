@@ -42,6 +42,8 @@ type Config struct {
 	BleWatchLocation              int
 	GateOpenNumber                string
 	GateInfoNumber                string
+	GateOpeningSec                int64
+	GateDwellTimeSec              int64
 	BLEResumeAbsenceDurationSec   int64
 	BLEPeriodSec                  int64 // TODO remove
 	KeypadHitLimit                int

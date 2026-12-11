@@ -453,40 +453,51 @@ func TestParseSMS(t *testing.T) {
 	}
 }
 
-func TestCheckAndOpen(t *testing.T) {
+func TestCheckAndOpen2(t *testing.T) {
 	type test struct {
-		args      string
-		phone     string
-		sms       string
-		relevance time.Duration
+		RSSI int
+		want bool
+		time int64
 	}
-	var unix0 int64 = 1785660000
-	var tests []int64
-	tests = append(tests, unix0)
-	unix0 += 30
-	tests = append(tests, unix0)
-	unix0 += 30
-	tests = append(tests, unix0)
-	unix0 += 121
-	tests = append(tests, unix0)
-	unix0 += 30
-	tests = append(tests, unix0)
-	var gk BLEGatekeeper
-	gk.init()
 	var cfg config.Config
 	cfg.BLEResumeAbsenceDurationSec = 120
-	res := make(map[int64]bool)
-	for _, tt := range tests {
-		bt := BLETracking{MAC: "B8:59:C8:26:28:38", Time: tt}
+	cfg.GateOpeningSec = 20
+	cfg.GateDwellTimeSec = 15
+
+	tests := []test{
+		// 0-4
+		{-99, true, 1785660000},
+		{-99, false, 1785660000 + 30},
+		{-99, false, 1785660000 + 30 + 30},
+		{-99, true, 1785660000 + 30 + 30 + 121},
+		{-99, false, 1785660000 + 30 + 30 + 121 + 30},
+		// 5-10
+		{-99, true, 1785661000},
+		{-98, false, 1785661000 + 30},
+		{-92, true, 1785661000 + 30 + 11},
+		{-99, false, 1785661000 + 30 + 11 + 30},
+		{-92, false, 1785661000 + 30 + 11 + 30 + 45},
+		{-91, true, 1785661000 + 30 + 11 + 30 + 45 + 1},
+		// 11-15
+		{-99, true, 1785662000},
+		{-98, false, 1785662000 + 30},
+		{-99, false, 1785662000 + 30 + 11},
+		{-92, true, 1785662000 + 30 + 11 + 1},
+		{-99, false, 1785662000 + 30 + 11 + 1 + 30},
+	}
+	var gk BLEGatekeeper
+	gk.init()
+
+	for i, tt := range tests {
+		bt := BLETracking{MAC: "B8:59:C8:26:28:38", Time: tt.time, RSSI: tt.RSSI}
+		got := false
 		gk.checkAndOpenFunc([]*BLETracking{&bt}, &cfg, bt.AsTime().Add(2*time.Second),
 			func(bt *BLETracking, cfg *config.Config) bool {
-				res[bt.Time] = true
+				got = true
 				return true
 			})
-	}
-	want := 2
-	got := len(res)
-	if got != want {
-		t.Errorf("got %d times opened, want %d", got, want)
+		if got != tt.want {
+			t.Errorf("got %v, want %v for test[%d]", got, tt.want, i)
+		}
 	}
 }

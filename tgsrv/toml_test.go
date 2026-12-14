@@ -31,14 +31,12 @@ PalesPortalUser = "mmm@gmail.com"
 PalesPortalPwd = "bbb"
 GateOpenNumber = "+79961234567"
 GateInfoNumber = "+79991234567"
-BLEPeriodSec = 40
 KeypadHitLimit                = 5
 KeypadHitLimitDurationMinutes = 1
 KeypadThrottleMinutes         = 3
 NtfyURL = "http://localhost:8081"
 NtfyToken = "tk_u"
 LogsTikerMinutes = 10
-BLEAutoOpenLagMin = 10
 
 [BTMacSystem]
 "CA:7E:07:37:41:48" = "pal-es spider i-wr"
@@ -145,7 +143,6 @@ func TestTOMLConfig(t *testing.T) {
 		BleWatchLocation              int
 		GateOpenNumber                string
 		GateInfoNumber                string
-		BLEPeriodSec                  int64
 		KeypadHitLimit                int
 		KeypadHitLimitDurationMinutes int64
 		KeypadThrottleMinutes         int64
@@ -153,7 +150,6 @@ func TestTOMLConfig(t *testing.T) {
 		NtfyURL                       string
 		NtfyToken                     string
 		OpenSchedule                  map[string]int // "09:00"=10\n"10:30"=5\n"22:00"=15   "hh:mm"=number_of_minutes
-		BLEAutoOpenLagMin             int64
 		BTMacSystem                   map[string]string
 		BTMacIgnore                   map[string]string
 		BTMacAutoOpenGate             map[string]string

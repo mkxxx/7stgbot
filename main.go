@@ -30,7 +30,7 @@ import (
 
 var logger *zap.SugaredLogger
 var (
-	cfgDir  string
+	cfgPath string
 	logfile string
 	noTGBot bool
 	debug   bool
@@ -41,7 +41,7 @@ var db *sql.DB
 
 func main() {
 	flag.StringVar(&logfile, "logfile", "7stgbot.log", "log file")
-	flag.StringVar(&cfgDir, "cfg", "./", "Path to config dir containing config.toml and data files")
+	flag.StringVar(&cfgPath, "cfg", "./", "Path to config dir containing config.toml or config file itself. Data files are expected to be in the same directory")
 	flag.BoolVar(&noTGBot, "notgbot", false, "Start telegram bot (must be configured in config)")
 	flag.BoolVar(&debug, "debug", false, "set debug level of logger")
 	flag.StringVar(&user, "u", "", "user   For development env only. Do not to be used in other environments")
@@ -120,7 +120,20 @@ func main() {
 
 	var cfg config.Config
 	cfgSub := &config.ConfigSubscription{}
-	cfgPath := filepath.Join(cfgDir, "config.toml")
+
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		logger.Errorf("%q: %v", cfgPath, err)
+		flag.PrintDefaults()
+		return
+	}
+	var cfgDir string
+	if info.IsDir() {
+		cfgDir = cfgPath
+		cfgPath = filepath.Join(cfgPath, "config.toml")
+	} else {
+		cfgDir = filepath.Dir(cfgPath)
+	}
 	if _, err := toml.DecodeFile(cfgPath, &cfg); err != nil {
 		logger.Errorf("error parsing toml config by path %q: %v", cfgPath, err)
 		flag.PrintDefaults()
@@ -142,7 +155,12 @@ func main() {
 	g.CfgDir = cfgDir
 	g.Abort = abort
 	g.Phones = make(map[string]*tgsrv.PalESUser)
-	readCsv(filepath.Join(cfgDir, "pales_users.csv"), palgateUserFunc(g.Phones))
+	usersFilePath := filepath.Join(cfgDir, "pales_users.csv")
+	readCsv(usersFilePath, palgateUserFunc(g.Phones))
+	_, err = os.Stat(usersFilePath)
+	if err == nil {
+		logger.Infof("loaded %d users from %s", len(g.Phones), usersFilePath)
+	}
 	g.RestrictedPhones = make(map[string]bool)
 	readLines(filepath.Join(cfgDir, "gate-phones-restricted.txt"), func(s string, _ int) { g.RestrictedPhones[s] = true })
 	g.PalesTokenFilename = filepath.Join(cfgDir, "t.txt")

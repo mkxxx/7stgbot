@@ -86,13 +86,7 @@ func loadRegistry(dir string) *Registry {
 			}
 		}
 	}
-	searchResult, _ := search("")
-	if searchResult == nil {
-		searchResult = &SearchResult{}
-	}
+	searchResult := &SearchResult{}
 	searchRecords := make(map[string]*SearchRecord)
-	for _, r := range searchResult.Records {
-		searchRecords[r.PlotNumber] = r
-	}
 	return &Registry{registry: records, searchResult: searchResult, searchRecords: searchRecords}
 }

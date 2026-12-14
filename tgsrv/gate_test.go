@@ -11,8 +11,6 @@ import (
 
 func TestBTMacsFromTOML(t *testing.T) {
 	tomlData := `
-BLEAutoOpenLagMin = 3
-
 [BTMacSystem]
 "CA:7E:07:37:41:48" = "pal-es spider i-wr"
 "CA:7E:07:37:41:4E" = "pal-es spider i-wr"
@@ -31,7 +29,6 @@ BLEAutoOpenLagMin = 3
 `
 
 	type Config struct {
-		BLEAutoOpenLagMin int64
 		BTMacSystem       map[string]string
 		BTMacIgnore       map[string]string
 		BTMacAutoOpenGate map[string]string

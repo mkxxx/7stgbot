@@ -6,6 +6,9 @@ import (
 )
 
 type Config struct {
+	EnabledServices struct {
+		PALES bool
+	}
 	Port                   int
 	StaticDir              string
 	StaticGateAppDir       string
@@ -45,14 +48,13 @@ type Config struct {
 	GateOpeningSec                int64
 	GateDwellTimeSec              int64
 	BLEResumeAbsenceDurationSec   int64
-	BLEPeriodSec                  int64 // TODO remove
 	KeypadHitLimit                int
 	KeypadHitLimitDurationMinutes int64
 	KeypadThrottleMinutes         int64
 	NtfyURL                       string
 	NtfyToken                     string
 	OpenSchedule                  map[string]int // "09:00"=10\n"10:30"=5\n"22:00"=15   "hh:mm"=number_of_minutes
-	BLEAutoOpenLagMin             int64          // TODO remove
+	BLETrackingGateLocation       int
 	BTMacIgnore                   map[string]string
 	BTMacAutoOpenGate             map[string]string
 	BTNameAutoOpenGate            map[string]string
@@ -64,6 +66,7 @@ type Config struct {
 	TestLocation                  int
 	LogLocations                  map[string]bool
 	NtfyLocation                  int
+	SNTClubUsersURL               string
 	MQTT                          struct {
 		F struct {
 			URL             string

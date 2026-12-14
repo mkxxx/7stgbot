@@ -198,7 +198,6 @@ func newWebServer(port int, staticDir string, dir string, QRElements map[string]
 	topicEvents := make(chan string, 1)
 
 	ipReq := make(chan Pair[string, chan string], 4)
-
 	go g.palesLoginAndLoadLoop(abort, topicEvents, cfg, cfgSub.Subscribe())
 	go g.handlingCalls(abort)
 	go g.handlingSmses(abort)
@@ -1597,11 +1596,13 @@ func remoteIP(r *http.Request) string {
 }
 
 func (ws *webSrv) loadSntClubUsers() {
+	if ws.gate.Cfg.SNTClubUsersURL == "" {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"https://file.sntclub.ru/upload/downloadfiles/5a6/45y97kpixruiqkj6fkigsqxpo571e24m/Registry_people_07-04-2026.xlsx", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ws.gate.Cfg.SNTClubUsersURL, nil)
 
 	if err != nil {
 		Logger.Errorf("%v", err)

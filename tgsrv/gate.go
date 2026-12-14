@@ -73,9 +73,6 @@ type Gate struct {
 	Phones                 map[string]*PalESUser
 	RestrictedPhones       map[string]bool
 	Cfg                    *config.Config
-	TelegramUrl            string
-	TelegramChatId         string
-	TelegramTimeoutSec     int
 	ProxyUrl               string
 	phoneCalls             chan *PhoneCall
 	phoneSmses             chan *PhoneSms
@@ -110,8 +107,6 @@ type Gate struct {
 	TelegramNotification   chan *Notification
 	GateCommands           chan *GateCommandAndText
 	NtfyNotification       chan *Notification
-	NtfyURL                string
-	NtfyToken              string
 	schedule               chan map[string]int
 	bleSchedule            chan map[string]int
 	Abort                  chan struct{}
@@ -327,16 +322,11 @@ func PalesUserFromCsv(row []string, cols map[string]int) *PalESUser {
 
 func (g *Gate) Init(cfg *config.Config, db *sql.DB) {
 	g.Cfg = cfg
-	g.TelegramUrl = cfg.TelegramUrl
-	g.TelegramChatId = cfg.TelegramChatId
-	g.TelegramTimeoutSec = cfg.TelegramTimeoutSec
 	g.ProxyUrl = cfg.ProxyUrl
 	g.PalesPortalUser = cfg.PalesPortalUser
 	g.PalesPortalPwd = cfg.PalesPortalPwd
 	g.GateOpenNumber = cfg.GateOpenNumber
 	g.GateInfoNumber = cfg.GateInfoNumber
-	g.NtfyURL = cfg.NtfyURL
-	g.NtfyToken = cfg.NtfyToken
 	g.RateWatcher = &RateWatcher{
 		Duration:         time.Duration(cfg.KeypadHitLimitDurationMinutes) * time.Minute,
 		ThrottleDuration: time.Duration(cfg.KeypadThrottleMinutes) * time.Minute}
@@ -1398,7 +1388,7 @@ Loop:
 				g.logBLETrackings(btbt)
 			}
 			// ignore if system location is unknown or not from system location
-			if btbt[0].Location != 100 {
+			if btbt[0].Location != cfg.BLETrackingGateLocation {
 				continue
 			}
 			btbt = filterOut(btbt, cfg.BTMacIgnore)
@@ -1734,6 +1724,9 @@ func IntToBaseCustom(n int64, alphabet string) string {
 }
 
 func (g *Gate) palesLoginAndLoadLoop(abort chan struct{}, topicEvents <-chan string, cfg *config.Config, cfgSub chan *config.Config) {
+	if !cfg.EnabledServices.PALES {
+		return
+	}
 	g.login(false)
 	{
 		st := g.loadPalesTimeGroups()
@@ -2451,21 +2444,6 @@ func totpSecret(phone string) string {
 }
 
 func (g *Gate) sendingSystemNotification(abort chan struct{}) {
-Loop:
-	for {
-		select {
-		case m := <-g.TelegramNotification:
-			msg := m.msg
-			Logger.Infof("telegram: %s", msg)
-			g.sendTelegram(msg)
-
-		case <-abort:
-			break Loop
-		}
-	}
-}
-
-func (g *Gate) sendTelegram(msg string) {
 	var client *http.Client
 	if len(g.ProxyUrl) != 0 {
 		proxyURL, err := url.Parse(g.ProxyUrl)
@@ -2477,14 +2455,32 @@ func (g *Gate) sendTelegram(msg string) {
 	} else {
 		client = &http.Client{}
 	}
+Loop:
+	for {
+		select {
+		case m := <-g.TelegramNotification:
+			msg := m.msg
+			Logger.Infof("telegram: %s", msg)
+			g.sendTelegram(client, msg)
+
+		case <-abort:
+			break Loop
+		}
+	}
+}
+
+func (g *Gate) sendTelegram(client *http.Client, msg string) {
+	if g.Cfg.TelegramUrl == "" {
+		return
+	}
 	formData := url.Values{
-		"chat_id": {g.TelegramChatId},
+		"chat_id": {g.Cfg.TelegramChatId},
 		"text":    {msg + time.Now().In(Location).Format(" (2006-01-02 15:04:05)")},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.TelegramTimeoutSec)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.Cfg.TelegramTimeoutSec)*time.Second)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, "POST", g.TelegramUrl, strings.NewReader(formData.Encode()))
+	req, err := http.NewRequestWithContext(ctx, "POST", g.Cfg.TelegramUrl, strings.NewReader(formData.Encode()))
 	if err != nil {
 		Logger.Errorf("error calling telegram: %v", err)
 		return
@@ -2499,10 +2495,14 @@ func (g *Gate) sendTelegram(msg string) {
 }
 
 func (g *Gate) sendingUserNotification(abort chan struct{}) {
-	server, _ := url.Parse(g.NtfyURL)
-	publisher, err := gotfy.NewPublisher(server, gotfy.WithAuth("", g.NtfyToken))
-	if err != nil {
-		Logger.Errorf("error NewPublisher: %v", err)
+	var publisher *gotfy.Publisher
+	var err error
+	if g.Cfg.NtfyURL != "" {
+		serverURL, _ := url.Parse(g.Cfg.NtfyURL)
+		publisher, err = gotfy.NewPublisher(serverURL, gotfy.WithAuth("", g.Cfg.NtfyToken))
+		if err != nil {
+			Logger.Errorf("error NewPublisher: %v", err)
+		}
 	}
 Loop:
 	for {
@@ -2510,7 +2510,11 @@ Loop:
 		case m := <-g.NtfyNotification:
 			msg := m.msg
 			if publisher == nil {
-				Logger.Debugf("CAN'T SEND TO ntfy DUE TO PREVIOUS ERROR: %s", msg)
+				if err == nil {
+					Logger.Debugf("NTFY: %s", msg)
+				} else {
+					Logger.Debugf("CAN'T SEND TO ntfy DUE TO PREVIOUS ERROR: %s", msg)
+				}
 				continue
 			}
 			if m.user {
@@ -2527,7 +2531,7 @@ Loop:
 }
 
 func (g *Gate) sendNtfy(publisher *gotfy.Publisher, topic, msg string) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.TelegramTimeoutSec)*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(g.Cfg.TelegramTimeoutSec)*time.Second)
 	defer cancel()
 	_, err := publisher.SendMessage(ctx, &gotfy.Message{
 		Topic:   topic,

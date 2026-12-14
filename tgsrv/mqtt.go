@@ -24,6 +24,9 @@ const (
 )
 
 func (g *Gate) listenPalESMQTT(abort chan struct{}, topicEvents chan string) {
+	if !g.Cfg.EnabledServices.PALES {
+		return
+	}
 	for {
 		token := g.PalESPortalUserToken.Load().(string)
 		if token == "" {

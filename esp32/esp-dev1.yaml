@@ -80,7 +80,7 @@ globals:
     restore_value: no
   - id: throttle_seconds
     type: int
-    initial_value: "30" # Не чаще 1 раза в _ для одного MAC
+    initial_value: "22" # Не чаще 1 раза в _ для одного MAC
   - id: ble_queue
     type: "std::vector<std::map<std::string, std::string>>"
     restore_value: no
@@ -90,6 +90,18 @@ globals:
   - id: current_location
     type: std::string
     initial_value: '"1"'
+  - id: last_batch_send_time
+    type: unsigned long
+    restore_value: no
+    initial_value: "0"
+  - id: offline
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: failed_attempts_count
+    type: int
+    restore_value: no
+    initial_value: "0"  
 
 
 substitutions:
@@ -118,9 +130,8 @@ text:
         - logger.log:
             format: "%s received"
             args: ["x.c_str()"]
-        - switch.turn_on: relay_1
-        - delay: 1s
-        - switch.turn_off: relay_1
+        - script.execute: relay_pulse_19s
+
   - platform: template
     name: "Relay_Turn_On"
     id: relay_turn_on
@@ -132,6 +143,7 @@ text:
             format: "%s received"
             args: ["x.c_str()"]
         - switch.turn_on: relay_1
+
   - platform: template
     name: "Relay_Turn_Off"
     id: relay_turn_off
@@ -143,7 +155,6 @@ text:
             format: "%s received"
             args: ["x.c_str()"]
         - switch.turn_off: relay_1
-
 
 wireguard:
   id: wg0
@@ -188,7 +199,7 @@ binary_sensor:
       then:
         - logger.log: "Ворота открываются!"
         - http_request.post:
-            url: !secret url_gate_opened
+            url: !secret test_url_gate_opened
             request_headers:
               Content-Type: application/json
             json: !lambda |-
@@ -200,6 +211,10 @@ http_request:
 
 # Добавим отдельный таймер для очистки памяти, чтобы не нагружать BLE обработчик
 interval:
+  - interval: 20s
+    then:
+      - script.execute: send_empty_batch_as_ping_script
+
   - interval: 10min
     then:
       - lambda: |-
@@ -215,10 +230,18 @@ interval:
             }
           }
 
-  - interval: 4s
+  - interval: 1s
     then:
       - lambda: |-
           if (id(ble_queue).empty()) return;
+
+          unsigned long now = millis();
+          if (now >= id(last_batch_send_time)) {
+            if (now - id(last_batch_send_time) < 3500) return;
+          } else {
+            if ((0xFFFFFFFF - id(last_batch_send_time) + now) < 3500) return;
+          }
+          id(last_batch_send_time) = now;
 
           auto current_batch = id(ble_queue);
           id(ble_queue).clear();
@@ -250,7 +273,6 @@ interval:
           id(send_batch_script).execute(json_payload);
 
 
-
 esp32_ble_tracker:
   on_ble_advertise:
     - then:
@@ -280,7 +302,7 @@ esp32_ble_tracker:
             std::map<std::string, std::string> device;          
             device["mac"] = mac;
             device["rssi"] = std::to_string(x.get_rssi());
-            device["name"] = x.get_name();
+            device["name"] = std::string(x.get_name().c_str());
             device["location"] = id(current_location);
             device["count"] = std::to_string(total_count);
 
@@ -380,13 +402,12 @@ script:
             - delay: 100ms
             - output.set_level: { id: buzzer_pin, level: 0% }
 
-
   - id: send_batch_script
     parameters:
       payload: string
     then:
       - http_request.post:
-          url: !secret url_ble2
+          url: !secret test_url_ble2
           request_headers:
             Content-Type: application/json
           body: !lambda |-
@@ -394,7 +415,43 @@ script:
           on_response:
             - lambda: |-
                 ESP_LOGD("batch_http", "Batch sent. Status: %d", response->status_code);
-          
+
+  # Скрипт отправки запроса с проверкой доступности приложения/сети
+  - id: send_empty_batch_as_ping_script
+    mode: single
+    then:
+      - http_request.post:
+          url: !secret test_url_ble2
+          request_headers:
+            Content-Type: application/json
+          body: "[]"          
+          # Срабатывает, если удаленный сервер ответил (сеть и приложение доступны)
+          on_response:
+            - lambda: |-
+                ESP_LOGD("network_check", "Успешный пинг приложения. Код ответа: %d", response->status_code);
+                id(failed_attempts_count) = 0; // Сбрасываем счетчик ошибок
+                if (id(offline)) {
+                  id(offline) = false;
+                  ESP_LOGI("network_check", "Связь восстановлена! Режим offline = false");
+                }                
+          # Срабатывает при физическом отсутствии интернета, таймауте или если хост недоступен
+          on_error:
+            - lambda: |-
+                id(failed_attempts_count)++;
+                ESP_LOGW("network_check", "Ошибка пинга приложения! Попытка: %d/3", id(failed_attempts_count));
+                
+                if (id(failed_attempts_count) >= 3 && !id(offline)) {
+                  id(offline) = true;
+                  ESP_LOGE("network_check", "Приложение недоступно 3 раза подряд! Режим offline = true");
+                }
+
+  - id: relay_pulse_19s
+    mode: single # Игнорирует повторные вызовы, пока скрипт выполняется
+    then:
+      - switch.turn_on: relay_1
+      - delay: 19s
+      - switch.turn_off: relay_1
+
 
 matrix_keypad:
   id: my_keypad
@@ -438,7 +495,7 @@ key_collector:
             args: ["x.c_str()"]
         - output.set_level: { id: buzzer_pin, level: 0% }
         - http_request.post:
-            url: !secret url_keypad
+            url: !secret test_url_keypad
             request_headers:
               Content-Type: application/json
             json: !lambda |-
@@ -465,6 +522,12 @@ key_collector:
                       id(sound_error).execute();
                       ESP_LOGE("keypad", "Статус: %d", status_val);
                     }
+            on_error:
+              then:
+                - logger.log:
+                    level: ERROR
+                    format: "Ошибка сети при отправке PIN-кода"
+                - script.execute: sound_error
 
     # Срабатывает если нажата '#' НО введено меньше 1 символов
     on_timeout:

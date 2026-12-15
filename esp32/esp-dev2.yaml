@@ -81,7 +81,7 @@ globals:
     restore_value: no
   - id: throttle_seconds
     type: int
-    initial_value: "30" # Не чаще 1 раза в _ для одного MAC
+    initial_value: "22" # Не чаще 1 раза в _ для одного MAC
   - id: ble_queue
     type: "std::vector<std::map<std::string, std::string>>"
     restore_value: no
@@ -91,6 +91,18 @@ globals:
   - id: current_location
     type: std::string
     initial_value: '"100"'
+  - id: last_batch_send_time
+    type: unsigned long
+    restore_value: no
+    initial_value: "0"
+  - id: offline
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: failed_attempts_count
+    type: int
+    restore_value: no
+    initial_value: "0"  
 
 
 substitutions:
@@ -118,9 +130,8 @@ text:
         - logger.log:
             format: "%s received"
             args: ["x.c_str()"]
-        - switch.turn_on: relay_1
-        - delay: 1s
-        - switch.turn_off: relay_1
+        - script.execute: relay_pulse_19s
+
   - platform: template
     name: "Relay_Turn_On"
     id: relay_turn_on
@@ -200,6 +211,10 @@ http_request:
 
 # Добавим отдельный таймер для очистки памяти, чтобы не нагружать BLE обработчик
 interval:
+  - interval: 20s
+    then:
+      - script.execute: send_empty_batch_as_ping_script
+
   - interval: 10min
     then:
       - lambda: |-
@@ -215,10 +230,18 @@ interval:
             }
           }
 
-  - interval: 4s
+  - interval: 1s
     then:
       - lambda: |-
           if (id(ble_queue).empty()) return;
+
+          unsigned long now = millis();
+          if (now >= id(last_batch_send_time)) {
+            if (now - id(last_batch_send_time) < 3500) return;
+          } else {
+            if ((0xFFFFFFFF - id(last_batch_send_time) + now) < 3500) return;
+          }
+          id(last_batch_send_time) = now;
 
           auto current_batch = id(ble_queue);
           id(ble_queue).clear();
@@ -250,7 +273,6 @@ interval:
           id(send_batch_script).execute(json_payload);
 
 
-
 esp32_ble_tracker:
   on_ble_advertise:
     - then:
@@ -266,7 +288,34 @@ esp32_ble_tracker:
                 
               id(current_location) = "100";
               return;
-            }         
+            }
+            if (id(offline)) {
+              if (mac == "5B:0B:2D:AC:B1:E7" || 
+                  mac == "5B:00:DF:94:DD:1C" || 
+                  mac == "39:EC:26:C6:1C:F6" || 
+                  mac == "79:01:7B:7D:98:93" || 
+                  mac == "5B:AF:01:DE:4F:9B" || 
+                  mac == "1C:64:F0:2C:F5:46" || 
+                  mac == "41:42:D6:1C:30:6F" || 
+                  mac == "B8:59:C8:26:28:38" || 
+                  mac == "80:CC:12:D7:D4:09" || 
+                  mac == "5B:3F:F8:60:0F:A6" || 
+                  mac == "5B:D9:20:E2:78:35" || 
+                  mac == "0C:B7:89:14:26:AB" || 
+                  mac == "1C:79:2D:22:B3:C4" || 
+                  mac == "FE:77:26:D7:AF:CB" || 
+                  mac == "B1:32:65:5D:53:25" || 
+                  mac == "0C:B7:89:C1:69:4E" || 
+                  mac == "5B:0C:03:40:A4:00" || 
+                  mac == "12:4E:9D:A7:4A:48" || 
+                  mac == "10:39:17:0E:3C:74" || 
+                  mac == "70:26:05:DD:FB:CD" || 
+                  mac == "D0:10:4E:55:47:58") {
+  
+                id(relay_pulse_19s).execute();
+                return;
+              }
+            }
             unsigned long now = millis();
 
             if (id(last_call_time).count(mac) && (now - id(last_call_time)[mac] < id(throttle_seconds) * 1000)) {
@@ -280,7 +329,7 @@ esp32_ble_tracker:
             std::map<std::string, std::string> device;          
             device["mac"] = mac;
             device["rssi"] = std::to_string(x.get_rssi());
-            device["name"] = x.get_name();
+            device["name"] = std::string(x.get_name().c_str());
             device["location"] = id(current_location);
             device["count"] = std::to_string(total_count);
 
@@ -380,7 +429,6 @@ script:
             - delay: 100ms
             - output.set_level: { id: buzzer_pin, level: 0% }
 
-
   - id: send_batch_script
     parameters:
       payload: string
@@ -394,7 +442,43 @@ script:
           on_response:
             - lambda: |-
                 ESP_LOGD("batch_http", "Batch sent. Status: %d", response->status_code);
-          
+
+  # Скрипт отправки запроса с проверкой доступности приложения/сети
+  - id: send_empty_batch_as_ping_script
+    mode: single
+    then:
+      - http_request.post:
+          url: !secret url_ble2
+          request_headers:
+            Content-Type: application/json
+          body: "[]"          
+          # Срабатывает, если удаленный сервер ответил (сеть и приложение доступны)
+          on_response:
+            - lambda: |-
+                ESP_LOGD("network_check", "Успешный пинг приложения. Код ответа: %d", response->status_code);
+                id(failed_attempts_count) = 0; // Сбрасываем счетчик ошибок
+                if (id(offline)) {
+                  id(offline) = false;
+                  ESP_LOGI("network_check", "Связь восстановлена! Режим offline = false");
+                }                
+          # Срабатывает при физическом отсутствии интернета, таймауте или если хост недоступен
+          on_error:
+            - lambda: |-
+                id(failed_attempts_count)++;
+                ESP_LOGW("network_check", "Ошибка пинга приложения! Попытка: %d/3", id(failed_attempts_count));
+                
+                if (id(failed_attempts_count) >= 3 && !id(offline)) {
+                  id(offline) = true;
+                  ESP_LOGE("network_check", "Приложение недоступно 3 раза подряд! Режим offline = true");
+                }
+
+  - id: relay_pulse_19s
+    mode: single # Игнорирует повторные вызовы, пока скрипт выполняется
+    then:
+      - switch.turn_on: relay_1
+      - delay: 19s
+      - switch.turn_off: relay_1
+
 
 matrix_keypad:
   id: my_keypad
@@ -465,6 +549,24 @@ key_collector:
                       id(sound_error).execute();
                       ESP_LOGE("keypad", "Статус: %d", status_val);
                     }
+            on_error:
+              then:
+                - lambda: |-
+                    ESP_LOGE("keypad", "Ошибка сети при отправке PIN-кода: %s", x.c_str());
+
+                    if (id(offline)) {
+                      if (x.length() == 11 && (x.rfind("79", 0) == 0 || x.rfind("89", 0) == 0)) {
+                        ESP_LOGW("keypad", "Режим OFFLINE, код %s. Открываем ворота!", x.c_str());
+                        id(sound_success).execute();
+                        id(relay_pulse_19s).execute();
+                      } else {
+                        ESP_LOGW("keypad", "Режим OFFLINE, неизвестный код %s", x.c_str());
+                        id(sound_error).execute();
+                      }
+                    } else {
+                      id(sound_error).execute();
+                    }
+
 
     # Срабатывает если нажата '#' НО введено меньше 1 символов
     on_timeout:

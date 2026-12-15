@@ -140,6 +140,18 @@ func (t *KeypadCode) timestampSent() string {
 	return time.Unix(t.Time, 0).In(Location).Format("2006-01-02 15:04:05")
 }
 
+type ESPPing struct {
+	FreeHeap     int   `json:"free_heap"`
+	MinHeap      int   `json:"min_heap"`
+	LargestBlock int   `json:"largest_block"`
+	BLEMapLen    int   `json:"ble_map_len"`
+	UnixTime     int64 `json:"unix_time"`
+}
+
+func (p *ESPPing) Time() time.Time {
+	return time.Unix(p.UnixTime, 0)
+}
+
 var decoder = schema.NewDecoder()
 
 func init() {
@@ -231,6 +243,7 @@ func newWebServer(port int, staticDir string, dir string, QRElements map[string]
 	mux.HandleFunc("/gate/sms", ws.handleSMS)
 	mux.HandleFunc("/gate/opened", ws.handleOpened)
 	mux.HandleFunc("/gate/keypad", ws.handleKeypad)
+	mux.HandleFunc("/gate/espping", ws.handleESPPing)
 	mux.HandleFunc("/gate/automate/call", ws.handleAutomateCall)
 	mux.HandleFunc("/gate/automate/sms", ws.handleAutomateSMS)
 	mux.HandleFunc("/gate/mm/cmd", ws.handleMattermostCommand)
@@ -564,6 +577,34 @@ func (s *webSrv) handleKeypad(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 	default:
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func (s *webSrv) handleESPPing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Resource not found", http.StatusNotFound)
+		return
+	}
+	// 400 - bad format, 403 - forbidden, 429 - too many requests
+	defer r.Body.Close()
+	r.Body = http.MaxBytesReader(w, r.Body, 1048576)
+
+	bodyBytes, err := io.ReadAll(r.Body)
+	if err != nil {
+		Logger.Errorf("%s cannot read request body %v", r.URL.Path, err)
+		http.Error(w, "cannot read request body", http.StatusInternalServerError)
+		return
+	}
+	var espPing ESPPing
+	if err := json.NewDecoder(bytes.NewReader(bodyBytes)).Decode(&espPing); err != nil {
+		Logger.Errorf("%s cannot read request body %v  %s", r.URL.Path, err, string(bodyBytes))
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if espPing.FreeHeap == 0 {
+		Logger.Errorf("couldn't parse espping %s", string(bodyBytes))
+	} else {
+		Logger.Debugf("espping %s", string(bodyBytes))
 	}
 }
 

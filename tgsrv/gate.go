@@ -688,7 +688,9 @@ func (g *Gate) loadSMSes() {
 		cnt++
 	}
 	g.SMSSession = sess
-	Logger.Debugf("read: %d, added to channel: %d, pending: %d sms", len(smses), cnt, len(g.PendingSMSes))
+	if len(smses)+cnt+len(g.PendingSMSes) != 0 {
+		Logger.Debugf("read: %d, added to channel: %d, pending: %d sms", len(smses), cnt, len(g.PendingSMSes))
+	}
 }
 
 func cleanString(str string, delimiters string) string {

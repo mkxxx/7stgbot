@@ -3,13 +3,13 @@ esphome:
   friendly_name: esp-dev2
 
 esp32:
-#  board: esp32dev
   board: nodemcu-32s
   framework:
     type: esp-idf
     advanced:
       minimum_chip_revision: "3.1"
       ignore_efuse_mac_crc: false
+      sram1_as_iram: true
     sdkconfig_options:
       CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
       CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH: "y"
@@ -34,6 +34,7 @@ wifi:
   power_save_mode: LIGHT   # добавить — снизит потребление
 
 web_server:
+  version: 3
   auth:
     username: !secret ws_user
     password: !secret ws_pw
@@ -60,7 +61,9 @@ ota:
 
 captive_portal:
 
-    
+debug:
+  update_interval: 15s
+   
 sensor:
   - platform: internal_temperature
     name: "internal_temperature"
@@ -74,6 +77,11 @@ sensor:
     name: "uptime_sensor"
     id: uptime_sensor_id 
 
+  - platform: debug
+    free:
+      name: "Heap Free"
+    block:
+      name: "Heap Max Block" 
 
 globals:
   - id: last_call_time
@@ -143,6 +151,7 @@ text:
             format: "%s received"
             args: ["x.c_str()"]
         - switch.turn_on: relay_1
+
   - platform: template
     name: "Relay_Turn_Off"
     id: relay_turn_off
@@ -209,7 +218,16 @@ binary_sensor:
 http_request:
   timeout: 5s
 
-# Добавим отдельный таймер для очистки памяти, чтобы не нагружать BLE обработчик
+#  - interval: 10s
+#    then:
+#      - lambda: |-
+#          ESP_LOGI("heap", "free=%u min=%u largest_block=%u ble_queue=%u ble_map=%u",
+#                   (unsigned) esp_get_free_heap_size(),
+#                   (unsigned) esp_get_minimum_free_heap_size(),
+#                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+#                   (unsigned) id(ble_queue).size(),
+#                   (unsigned) id(last_call_time).size());
+
 interval:
   - interval: 20s
     then:
@@ -448,10 +466,16 @@ script:
     mode: single
     then:
       - http_request.post:
-          url: !secret url_ble2
+          url: !secret url_espping
           request_headers:
             Content-Type: application/json
-          body: "[]"          
+          json: !lambda |-
+            root["free_heap"] = (uint32_t) esp_get_free_heap_size();
+            root["min_heap"] = (uint32_t) esp_get_minimum_free_heap_size();
+            root["largest_block"] = (uint32_t) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+            root["ble_map_len"] = (uint32_t) id(last_call_time).size();
+            root["unix_time"] = (int)id(sntp_time).now().timestamp;
+          
           # Срабатывает, если удаленный сервер ответил (сеть и приложение доступны)
           on_response:
             - lambda: |-
@@ -483,14 +507,14 @@ script:
 matrix_keypad:
   id: my_keypad
   rows:
-    - pin: GPIO13 # 1 ч  б  123 (key 7 side)
-    - pin: GPIO22 # 2 б  с  456
-    - pin: GPIO14 # 3 се ж  789
-    - pin: GPIO27 # 4 ф  ф  *0#
+    - pin: GPIO13 # 1 (0) ч  б  123 (key 7 side)
+    - pin: GPIO22 # 2 (1) б  с  456
+    - pin: GPIO14 # 3 (2) се ж  789
+    - pin: GPIO27 # 4 (3) ф  ф  *0#
   columns:
-    - pin: GPIO26 # 5 си з  147*
-    - pin: GPIO19 # 6 з  к  2580
-    - pin: GPIO33 # 7 ж  ч  369#
+    - pin: GPIO26 # 5 (0) си з  147*
+    - pin: GPIO19 # 6 (1) з  к  2580
+    - pin: GPIO33 # 7 (2) ж  ч  369#
   keys: "123456789*0#"
 
   on_key:

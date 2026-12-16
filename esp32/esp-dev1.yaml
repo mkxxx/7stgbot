@@ -33,6 +33,7 @@ wifi:
   power_save_mode: LIGHT   # добавить — снизит потребление
 
 web_server:
+  version: 3
   auth:
     username: !secret ws_user
     password: !secret ws_pw
@@ -59,7 +60,9 @@ ota:
 
 captive_portal:
 
-    
+debug:
+  update_interval: 15s
+   
 sensor:
   - platform: internal_temperature
     name: "internal_temperature"
@@ -73,6 +76,11 @@ sensor:
     name: "uptime_sensor"
     id: uptime_sensor_id 
 
+  - platform: debug
+    free:
+      name: "Heap Free"
+    block:
+      name: "Heap Max Block" 
 
 globals:
   - id: last_call_time
@@ -209,7 +217,16 @@ binary_sensor:
 http_request:
   timeout: 5s
 
-# Добавим отдельный таймер для очистки памяти, чтобы не нагружать BLE обработчик
+#  - interval: 10s
+#    then:
+#      - lambda: |-
+#          ESP_LOGI("heap", "free=%u min=%u largest_block=%u ble_queue=%u ble_map=%u",
+#                   (unsigned) esp_get_free_heap_size(),
+#                   (unsigned) esp_get_minimum_free_heap_size(),
+#                   (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+#                   (unsigned) id(ble_queue).size(),
+#                   (unsigned) id(last_call_time).size());
+
 interval:
   - interval: 20s
     then:
@@ -448,10 +465,16 @@ script:
     mode: single
     then:
       - http_request.post:
-          url: !secret test_url_ble2
+          url: !secret test_url_espping
           request_headers:
             Content-Type: application/json
-          body: "[]"          
+          json: !lambda |-
+            root["free_heap"] = (uint32_t) esp_get_free_heap_size();
+            root["min_heap"] = (uint32_t) esp_get_minimum_free_heap_size();
+            root["largest_block"] = (uint32_t) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+            root["ble_map_len"] = (uint32_t) id(last_call_time).size();
+            root["unix_time"] = (int)id(sntp_time).now().timestamp;
+          
           # Срабатывает, если удаленный сервер ответил (сеть и приложение доступны)
           on_response:
             - lambda: |-

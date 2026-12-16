@@ -86,7 +86,6 @@ type Gate struct {
 	CfgDir                 string
 	palesLastLog           *PalesLogUser
 	lastOpenedNotification time.Time
-	lastOpenCommandTime    atomic.Int64
 	lastOpenedTime         atomic.Int64
 	GateOpenNumber         string
 	GateInfoNumber         string
@@ -351,7 +350,6 @@ func (g *Gate) Init(cfg *config.Config, db *sql.DB) {
 	g.wifiClients = make(chan any, 8)
 	g.openedEvets = make(chan OpenTime, 8)
 	g.palesLastLog = &PalesLogUser{}
-	g.lastOpenCommandTime = atomic.Int64{}
 	g.lastOpenedTime = atomic.Int64{}
 	{
 		s, err := g.Settings.Find(lastOpenedTimeKey)
@@ -762,7 +760,6 @@ func (g *Gate) lock(d time.Duration) {
 type OpenMonitor struct {
 	secondToLast time.Time
 	last         time.Time
-	doubling     bool
 }
 
 func (m *OpenMonitor) opened(t time.Time) {
@@ -771,22 +768,10 @@ func (m *OpenMonitor) opened(t time.Time) {
 	}
 	if t.Before(m.last) {
 		m.secondToLast = t
-		dist := m.last.Sub(m.secondToLast)
-		m.doubling = dist >= 7*time.Second && dist < 17*time.Second
 	} else {
 		m.secondToLast = m.last
 		m.last = t
-		if m.doubling {
-			m.doubling = false
-		} else {
-			dist := m.last.Sub(m.secondToLast)
-			m.doubling = dist >= 7*time.Second && dist < 17*time.Second
-		}
 	}
-}
-
-func (m *OpenMonitor) isDoublingBefore(before time.Time) bool {
-	return m.doubling && m.last.Before(before)
 }
 
 /*
@@ -824,9 +809,10 @@ func (g *Gate) handlingGateState(abort <-chan struct{}, cfg *config.Config, cfgS
 		}
 	}
 	minuteTicker := time.NewTicker(time.Minute)
-	var tenSecAfterErrorChan <-chan time.Time
-	reset := false
+	var tenSecAfterOpenErrorChan <-chan time.Time
+	resetMinuteTicker := false
 	lastOpenedTimeNano := g.lastOpenedTime.Load()
+	var lastOpenCommandTime time.Time
 	var lastGateOpenCommand *GateCommandAndText
 	var lockedUntil time.Time
 	var openMonitor OpenMonitor
@@ -839,7 +825,7 @@ Loop:
 			cmd.text += now.In(Location).Format(" 0102 15:04:05")
 			switch cmd.command {
 			case Open:
-				tenSecAfterErrorChan = nil
+				tenSecAfterOpenErrorChan = nil
 				if inOpenedState {
 					if cmd.systemNotification == "" {
 						Logger.Infof("ignoring open command in opened state for: %q", cmd.text)
@@ -851,11 +837,12 @@ Loop:
 					continue
 				}
 				lastGateOpenCommand = cmd
+				lastOpenCommandTime = now
 				err := g.sendCommandToGate(cmd.text, now, cmd.command)
 				g.updateLastOpenedTime(now)
 				openMonitor.opened(now)
 				if err != nil {
-					tenSecAfterErrorChan = time.NewTicker(10 * time.Second).C
+					tenSecAfterOpenErrorChan = time.NewTicker(10 * time.Second).C
 				}
 				if cmd.systemNotification != "" {
 					if err != nil {
@@ -866,7 +853,7 @@ Loop:
 				}
 
 			case KeepOpenBegin:
-				tenSecAfterErrorChan = nil
+				tenSecAfterOpenErrorChan = nil
 				if inOpenedState {
 					Logger.Infof("ignoring keep open command in opened state for: %q", cmd.text)
 					continue
@@ -907,28 +894,31 @@ Loop:
 
 			}
 
-		case <-tenSecAfterErrorChan:
+		case <-tenSecAfterOpenErrorChan:
 			gateText, err := g.getGateTextValue(lastGateOpenCommand.command)
 			if err != nil {
 				break
 			}
 			if gateText == lastGateOpenCommand.text {
-				tenSecAfterErrorChan = nil
+				tenSecAfterOpenErrorChan = nil
 				break
 			}
 			now := time.Now()
+			if lastGateOpenCommand.command == Open {
+				lastOpenCommandTime = now
+			}
 			err = g.sendCommandToGate(lastGateOpenCommand.text, now, lastGateOpenCommand.command)
 			if err != nil {
 				break
 			}
-			tenSecAfterErrorChan = nil
+			tenSecAfterOpenErrorChan = nil
 			g.updateLastOpenedTime(now)
 			openMonitor.opened(now)
 
 		case <-minuteTicker.C:
-			if reset {
+			if resetMinuteTicker {
 				minuteTicker.Reset(time.Minute)
-				reset = false
+				resetMinuteTicker = false
 			}
 			now := time.Now()
 			var lot time.Time
@@ -944,28 +934,25 @@ Loop:
 				g.Settings.Update(&s)
 			}
 			if !inOpenedState {
-				if openMonitor.isDoublingBefore(now.Add(-time.Minute)) {
-					g.openGate("freeze-prevention", "")
-					g.sendSystemNotification(fmt.Sprintf("OPENED by freeze-prevention %s", time.Now().In(Location).Format("15:04:05")))
-				} else {
-					minutes := sch.period(time.Now())
-					remaining := time.Duration(minutes)*time.Minute - now.Sub(lot)
-					if remaining < time.Minute {
-						if remaining >= 5*time.Second {
-							minuteTicker.Reset(remaining)
-							reset = true
-						} else {
-							// assert: remaining < 5*time.Second
-							g.openGate("timer", "")
-							g.sendSystemNotification(fmt.Sprintf("OPENED by timer %s", time.Now().In(Location).Format("15:04:05")))
-							ev := GateEvent{Text: "Шлагбаум открывается... (расписание)"}
-							g.gateEvents <- ev
-							g.sendUserNotification(ev.Text)
-						}
+				minutes := sch.period(time.Now())
+				remaining := time.Duration(minutes)*time.Minute - now.Sub(lot)
+				if remaining < time.Minute {
+					if remaining >= 5*time.Second {
+						minuteTicker.Reset(remaining)
+						resetMinuteTicker = true
+					} else {
+						// assert: remaining < 5*time.Second
+						g.openGate("timer", "")
+						g.sendSystemNotification(fmt.Sprintf("OPENED by timer %s", time.Now().In(Location).Format("15:04:05")))
+						ev := GateEvent{Text: "Шлагбаум открывается... (расписание)"}
+						g.gateEvents <- ev
+						g.sendUserNotification(ev.Text)
 					}
 				}
 			}
-			g.syncGateRelayState(inOpenedState)
+			if now.Sub(lastOpenCommandTime) > time.Duration(cfg.GateOpeningSec)*time.Second {
+				g.syncGateRelayState(inOpenedState)
+			}
 
 		case cfg = <-cfgSub:
 			if !nonCfgSch {
@@ -1125,8 +1112,6 @@ func (g *Gate) sendCommandToGate(text string, now time.Time, cmd GateCommand) er
 	}
 	req.Header.Add("Content-Type", "application/x-www-form-urlencoded")
 	req.SetBasicAuth(g.Cfg.Gate.User, g.Cfg.Gate.Pwd)
-
-	g.lastOpenCommandTime.Store(now.Unix())
 
 	client := &http.Client{}
 	resp, err := client.Do(req)

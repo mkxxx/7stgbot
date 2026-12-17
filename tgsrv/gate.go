@@ -950,7 +950,7 @@ Loop:
 					}
 				}
 			}
-			if now.Sub(lastOpenCommandTime) > time.Duration(cfg.GateOpeningSec)*time.Second {
+			if inOpenedState || now.Sub(lastOpenCommandTime) > time.Duration(cfg.GateOpeningSec+10)*time.Second {
 				g.syncGateRelayState(inOpenedState)
 			}
 

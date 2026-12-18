@@ -308,6 +308,8 @@ esp32_ble_tracker:
               return;
             }
             if (id(offline)) {
+              if (id(relay_1).state) return;
+
               if (mac == "5B:0B:2D:AC:B1:E7" || 
                   mac == "5B:00:DF:94:DD:1C" || 
                   mac == "39:EC:26:C6:1C:F6" || 
@@ -577,7 +579,11 @@ key_collector:
               then:
                 - lambda: |-
                     ESP_LOGE("keypad", "Ошибка сети при отправке PIN-кода: %s", x.c_str());
-
+                    if (id(relay_1).state) {
+                      ESP_LOGE("keypad", "Ворота в открыттом положении. Игнорируем PIN-код %s", x.c_str());
+                      id(sound_error).execute();
+                      return;
+                    }
                     if (id(offline)) {
                       if (x.length() == 11 && (x.rfind("79", 0) == 0 || x.rfind("89", 0) == 0)) {
                         ESP_LOGW("keypad", "Режим OFFLINE, код %s. Открываем ворота!", x.c_str());

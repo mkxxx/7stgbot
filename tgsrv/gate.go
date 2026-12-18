@@ -66,6 +66,7 @@ type GateCommandAndText struct {
 	command            GateCommand
 	text               string
 	systemNotification string
+	priority           bool
 	args               any
 }
 
@@ -529,7 +530,7 @@ Loop:
 					g.sendSystemNotification(fmt.Sprintf("%s dial2 ok, but call is overdue %d s  %s %s", call.timestamp(), elapsed/time.Second, phone, g.userName(phone, "")))
 					continue
 				}
-				g.openGate(phone, "")
+				g.openGate(phone, "", true)
 				g.sendSystemNotification(fmt.Sprintf("OPENED %s dial2  %s %s", call.timestamp(), phone, g.userName(phone, "")))
 				ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (звонок)"}
 				g.gateEvents <- ev
@@ -741,8 +742,8 @@ func (g *Gate) sendNotification(msg string, system, user bool) {
 	}
 }
 
-func (g *Gate) openGate(text, systemNotification string) {
-	g.GateCommands <- &GateCommandAndText{command: Open, text: text, systemNotification: systemNotification}
+func (g *Gate) openGate(text, systemNotification string, priority bool) {
+	g.GateCommands <- &GateCommandAndText{command: Open, text: text, systemNotification: systemNotification, priority: priority}
 }
 
 func (g *Gate) keepOpenGate() {
@@ -835,6 +836,13 @@ Loop:
 				if now.Before(lockedUntil) {
 					g.sendSystemNotification(fmt.Sprintf("IGNORED open command %q %q", cmd.systemNotification, cmd.text))
 					continue
+				}
+				if !cmd.priority {
+					sinceLastOpened := now.Sub(time.Unix(0, g.lastOpenedTime.Load()))
+					gateCicleTime := time.Duration(2*cfg.GateOpeningSec+cfg.GateDwellTimeSec) * time.Second
+					if sinceLastOpened < gateCicleTime {
+						continue
+					}
 				}
 				lastGateOpenCommand = cmd
 				lastOpenCommandTime = now
@@ -942,7 +950,7 @@ Loop:
 						resetMinuteTicker = true
 					} else {
 						// assert: remaining < 5*time.Second
-						g.openGate("timer", "")
+						g.openGate("timer", "", false)
 						g.sendSystemNotification(fmt.Sprintf("OPENED by timer %s", time.Now().In(Location).Format("15:04:05")))
 						ev := GateEvent{Text: "Шлагбаум открывается... (расписание)"}
 						g.gateEvents <- ev
@@ -1205,18 +1213,20 @@ func (k *BLEGatekeeper) checkAndOpen(p []*BLETracking, cfg *config.Config, now t
 }
 
 func (k *BLEGatekeeper) checkAndOpenFunc(p []*BLETracking, cfg *config.Config, now time.Time,
-	f func(bt *BLETracking, cfg *config.Config) bool) {
+	f func(bt *BLETracking, cfg *config.Config, priority bool) bool) {
 
 	k.cleanRecentlyOpenedByTime(cfg, now)
-	toBeClosing := time.Duration(cfg.GateOpeningSec+cfg.GateDwellTimeSec+5) * time.Second
+	openAndDwellTime := time.Duration(cfg.GateOpeningSec+cfg.GateDwellTimeSec+5) * time.Second
 	for _, bt := range p {
+		priority := false
 		// skip recently ev
 		if ev, ok := k.RecentlyOpened[bt.MAC]; ok {
-			if bt.RSSI <= ev.opened.RSSI || now.Sub(ev.time) < toBeClosing {
+			if bt.RSSI <= ev.opened.RSSI || now.Sub(ev.time) < openAndDwellTime {
 				continue
 			}
+			priority = true
 		}
-		if f(bt, cfg) {
+		if f(bt, cfg, priority) {
 			k.RecentlyOpened[bt.MAC] = &openedEvent{opened: bt, last: bt, time: now}
 			break
 		}
@@ -1229,7 +1239,7 @@ func (k *BLEGatekeeper) checkAndOpenFunc(p []*BLETracking, cfg *config.Config, n
 	}
 }
 
-func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Config) bool {
+func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Config, priority bool) bool {
 	phone, ok := cfg.BTMacAutoOpenGate[bt.MAC]
 	if !ok && len(bt.Name) != 0 {
 		for k, ph := range cfg.BTNameAutoOpenGate {
@@ -1252,7 +1262,7 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 		g.sendSystemNotification(fmt.Sprintf("%s BLE restricted %s %s", bt.timestamp(), phone, u.name()))
 		return false
 	}
-	g.openGate(fmt.Sprintf("%s %s", bt.MAC, phone), "")
+	g.openGate(fmt.Sprintf("%s %s", bt.MAC, phone), "", priority)
 	g.sendSystemNotification(fmt.Sprintf("OPENED by BLE: %s (%s)  %s %s", bt.MAC, bt.timestamp(), phone, u.name()))
 	ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (1)"}
 	g.gateEvents <- ev
@@ -1313,7 +1323,7 @@ func (a *BLETrackingTimer) openAfterPeriodOfActivity(p []*BLETracking, prolonged
 		open = true
 	}
 	if open {
-		a.g.openGate("BLE timer", "OPENED by BLE timer")
+		a.g.openGate("BLE timer", "OPENED by BLE timer", false)
 		ev := GateEvent{Text: "Шлагбаум открывается... (3)"}
 		a.g.gateEvents <- ev
 		a.g.sendUserNotification(ev.Text)
@@ -1469,7 +1479,7 @@ Loop:
 					g.sendSystemNotification(fmt.Sprintf("WiFi restricted %s", u.name()))
 					continue
 				}
-				g.openGate(fmt.Sprintf("WiFi %s %s", ci.MAC, phone), "")
+				g.openGate(fmt.Sprintf("WiFi %s %s", ci.MAC, phone), "", true)
 				g.sendSystemNotification(fmt.Sprintf("OPENED by WiFi: %s (%s)  %s %s", ci.MAC, ci.Time, phone, u.name()))
 				ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (2)"}
 				g.gateEvents <- ev
@@ -1943,7 +1953,7 @@ func (g *Gate) loadPalESLogs(timeout time.Duration) int {
 		phone = g.findPhoneByName(l.Firstname, l.Lastname)
 	}
 	if g.allowedNow(phone) {
-		g.openGate(phone, "")
+		g.openGate(phone, "", true)
 		g.sendSystemNotification(fmt.Sprintf("OPENED by received log %s  %s", phone, g.userName(phone, "")))
 		/*
 			ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (PalGate log)"}
@@ -2151,7 +2161,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 			if phone, ok := g.Cfg.MaskedPhones[c.Code]; ok {
 				if u, ok := g.Phones[phone]; ok {
 					if g.allowedNow(phone) {
-						g.openGate(fmt.Sprintf("keypad %s", c.Code), "")
+						g.openGate(fmt.Sprintf("keypad %s", c.Code), "", true)
 						g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s %s", c.Code, u.name(), time.Now().In(Location).Format("15:04:05")))
 						ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (код)"}
 						g.gateEvents <- ev
@@ -2185,7 +2195,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 				g.sendSystemNotification(fmt.Sprintf("keypad code: user restricted %s %s", c.Code, u.name()))
 				return Err403Forbidden
 			}
-			g.openGate(fmt.Sprintf("keypad %s", c.Code), "")
+			g.openGate(fmt.Sprintf("keypad %s", c.Code), "",  true)
 			g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s %s", c.Code, u.name(), time.Now().In(Location).Format("15:04:05")))
 			ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (код)"}
 			g.gateEvents <- ev
@@ -2259,7 +2269,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 		if err == nil {
 			minLen := s.ValueInt(0)
 			if minLen != 0 && n >= minLen {
-				g.openGate(fmt.Sprintf("keypad %s", c.Code), "")
+				g.openGate(fmt.Sprintf("keypad %s", c.Code), "", true)
 				g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s in FAKE mode %s", c.Code, time.Now().In(Location).Format("15:04:05")))
 				ev := GateEvent{Text: "Шлагбаум открывается... (код)"}
 				g.gateEvents <- ev
@@ -2277,7 +2287,7 @@ func (g *Gate) openGateByCode(code *gate.KeypadCode) {
 		code.EndTimeMilli = time.Now().Add(time.Duration(code.TTLMinutes) * time.Minute).UnixMilli()
 		g.KeypadCodes.Update(code)
 	}
-	g.openGate(fmt.Sprintf("keypad %s", code.Code), "")
+	g.openGate(fmt.Sprintf("keypad %s", code.Code), "", true)
 	g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s", code.Code, time.Now().In(Location).Format("15:04:05")))
 	var ev GateEvent
 	if code.Temporal() {
@@ -2379,7 +2389,7 @@ func (g *Gate) phoneAsCodeEntered(phone string, c KeypadCode, smsIfNotFound bool
 		g.sendSystemNotification(fmt.Sprintf("keypad code: user restricted %s %s", c.Code, u.name()))
 		return Err403Forbidden
 	}
-	g.openGate(fmt.Sprintf("keypad %s", c.Code), "")
+	g.openGate(fmt.Sprintf("keypad %s", c.Code), "", true)
 	g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s %s", c.Code, u.name(), time.Now().In(Location).Format("15:04:05")))
 	ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (код)"}
 	g.gateEvents <- ev
@@ -2803,7 +2813,7 @@ func (g *Gate) doHandleMattermostSysCommand(cmd, args string) (res any, err erro
 				closedTime := time.Since(time.Unix(0, lastTime))
 				cancel := closedTime < wait // if was opened while waiting then cancel
 				if !cancel {
-					g.openGate(cmd, "")
+					g.openGate(cmd, "", true)
 					g.sendSystemNotification(fmt.Sprintf("opened by %s %s (minutes). previously opened %s ago", cmd, args,
 						closedTime.Round(time.Second)))
 					ev := GateEvent{Text: "Шлагбаум открывается... (4)"}
@@ -2812,7 +2822,7 @@ func (g *Gate) doHandleMattermostSysCommand(cmd, args string) (res any, err erro
 				}
 			}()
 		} else {
-			g.openGate(cmd, "")
+			g.openGate(cmd, "", true)
 			g.sendSystemNotification(fmt.Sprintf("opened by %s", cmd))
 			ev := GateEvent{Text: "Шлагбаум открывается... (4)"}
 			g.gateEvents <- ev

@@ -489,7 +489,7 @@ func TestCheckAndOpen2(t *testing.T) {
 		bt := BLETracking{MAC: "B8:59:C8:26:28:38", Time: tt.time, RSSI: tt.RSSI}
 		got := false
 		gk.checkAndOpenFunc([]*BLETracking{&bt}, &cfg, bt.AsTime().Add(2*time.Second),
-			func(bt *BLETracking, cfg *config.Config) bool {
+			func(bt *BLETracking, cfg *config.Config, priority bool) bool {
 				got = true
 				return true
 			})

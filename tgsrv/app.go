@@ -498,7 +498,7 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "В данный момент у вас не прав на проезд.", http.StatusForbidden)
 		return
 	}
-	b.g.openGate(phone+" web app", "")
+	b.g.openGate(phone+" web app", "", true)
 
 	ip := r.Header.Get("X-Client-Local-IP")
 	if !IsValidIPv4(ip) {

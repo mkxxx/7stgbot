@@ -1,6 +1,8 @@
 package tgsrv
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -22,16 +24,19 @@ const (
 
 // {"mac":"5B:00:DF:94:DD:1C","rssi":-71,"location":2,"time":1775136766,    "uuid":"","name":"iTAG  ","company_id":56604,"raw":"..."}
 type BLETracking struct {
-	MAC       string
-	RSSI      int
-	Name      string
-	UUID      string
-	CompanyId int `json:"company_id"`
-	Location  int
-	Time      int64 // seconds
-	Count     int
-	Raw       string
-	RawData   *BLEData
+	MAC           string
+	RSSI          int
+	Name          string
+	UUID          string
+	CompanyId     int `json:"company_id"`
+	Location      int
+	Time          int64 // seconds
+	Count         int
+	Raw           string
+	DeviceID      string `json:"device_id"`
+	DeviceTimeMin string `json:"device_time_min"` // unix seconds / 60 - 29964000
+	DeviceSign    string `json:"device_sign"`
+	RawData       *BLEData
 }
 
 func (t *BLETracking) timestamp() string {
@@ -92,11 +97,30 @@ func (t *BLETracking) initRawData() {
 		return
 	}
 	bd, err := ParseRawBLE(t.Raw)
+	t.RawData = bd
 	if err != nil {
 		Logger.Errorf("error parsing %q: %v", t.Raw, err)
-	} else {
-		t.RawData = bd
 	}
+}
+
+func (t *BLETracking) DeviceIDAndMinute(secret string) (deviceID string, minute time.Time, valid bool) {
+	t.initRawData()
+	if len(t.DeviceID) != 16 {
+		return "", minute, false
+	}
+	const epochOffsetMinutes int64 = 29964000
+	deviceTimeMin, err := strconv.ParseInt(t.DeviceTimeMin, 16, 64)
+	if err != nil {
+		return t.DeviceID, minute, false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(t.DeviceID + ":" + t.DeviceTimeMin))
+	expectedSign := hex.EncodeToString(mac.Sum(nil)[:8])
+	valid = strings.EqualFold(t.DeviceSign, expectedSign)
+
+	minute = time.Unix((deviceTimeMin+epochOffsetMinutes)*60, 0)
+
+	return t.DeviceID, minute, valid
 }
 
 type BLEFlags struct {
@@ -115,15 +139,30 @@ func (f *BLEFlags) String() string {
 	return hex.EncodeToString([]byte{f.All})
 }
 
+type ManufacturerItem struct {
+	ID   uint16
+	Data []byte
+}
+
+type IBeacon struct {
+	UUID    string
+	Major   uint16
+	Minor   uint16
+	TxPower int8
+}
+
+func (b *IBeacon) String() string {
+	return fmt.Sprintf("iBeacon UUID: %s Major: %d Minor: %d Power at 1m: %d", b.UUID, b.Major, b.Minor, b.TxPower)
+}
+
 type BLEData struct {
-	LocalName        string
-	TxPower          int8
-	ServiceUUIDs     []string
-	ManufacturerID   uint16
-	ManufacturerData []byte
-	IBeacon          *IBeacon
-	ServiceData      map[string][]byte
-	Flags            *BLEFlags
+	LocalName     string
+	TxPower       int8
+	ServiceUUIDs  []string
+	ServiceData   map[string][]byte
+	Manufacturers []ManufacturerItem // Главный (не-Google) блок всегда под индексом [0]
+	IBeacon       *IBeacon           // Ваша существующая структура iBeacon
+	Flags         *BLEFlags
 }
 
 func (bd *BLEData) String() string {
@@ -139,18 +178,20 @@ func (bd *BLEData) String() string {
 	}
 	if len(bd.ServiceUUIDs) != 0 {
 		sb.WriteString(" UUID: ")
-		sb.WriteString(strings.Join(bd.ServiceUUIDs, ""))
-	}
-	if bd.ManufacturerID != 0 {
-		sb.WriteString(" Manufacturer: ")
-		sb.WriteString(strconv.Itoa(int(bd.ManufacturerID)))
+		sb.WriteString(strings.Join(bd.ServiceUUIDs, ","))
 	}
 	if bd.IBeacon != nil {
 		sb.WriteString(" ")
 		sb.WriteString(bd.IBeacon.String())
-	} else if len(bd.ManufacturerData) != 0 {
-		sb.WriteString(" Data: ")
-		sb.WriteString(hex.EncodeToString(bd.ManufacturerData))
+	} else {
+		for _, m := range bd.Manufacturers {
+			sb.WriteString(" Manufacturer: ")
+			sb.WriteString(strconv.Itoa(int(m.ID)))
+			if len(m.Data) != 0 {
+				sb.WriteString(" Data: ")
+				sb.WriteString(hex.EncodeToString(m.Data))
+			}
+		}
 	}
 	if bd.Flags != nil {
 		sb.WriteString(" Flags: ")
@@ -168,40 +209,43 @@ func (bd *BLEData) String() string {
 			sb.WriteString(hex.EncodeToString(v))
 			i++
 		}
-		sb.WriteString(bd.Flags.String())
 	}
 	return sb.String()
 }
 
 // ParseRawBLE парсит сырой массив байт (adv_data + scan_rsp)
 func ParseRawBLE(p string) (*BLEData, error) {
-	payload, err := hex.DecodeString(p)
-	if err != nil {
-		return nil, err
-	}
 	var data BLEData
 	data.ServiceData = make(map[string][]byte)
 
+	payload, err := hex.DecodeString(p)
+	if err != nil {
+		return &data, err
+	}
+	hasFullName := false
 	offset := 0
 	for offset < len(payload) {
-		// 1. Читаем длину структуры. Если 0 — пакет закончился
 		length := int(payload[offset])
+		// Пропускаем нулевое выравнивание между adv_data и scan_rsp
 		if length == 0 {
-			break
+			offset++
+			continue
 		}
-		// Защита от битых пакетов и выхода за границы слайса
 		if offset+length+1 > len(payload) {
 			break
 		}
-		// Извлекаем тип и сами данные структуры
 		adType := payload[offset+1]
 		adData := payload[offset+2 : offset+length+1]
-
-		// Переходим к следующей GAP-структуре
 		offset += length + 1
 		switch adType {
-		case DataTypeLocalNameShort, DataTypeLocalNameFull:
+		case DataTypeLocalNameShort:
+			if !hasFullName {
+				data.LocalName = string(adData)
+			}
+
+		case DataTypeLocalNameFull:
 			data.LocalName = string(adData)
+			hasFullName = true
 
 		case DataTypeTxPower:
 			if len(adData) >= 1 {
@@ -214,9 +258,8 @@ func ParseRawBLE(p string) (*BLEData, error) {
 				data.ServiceUUIDs = append(data.ServiceUUIDs, fmt.Sprintf("0x%04X", uuid))
 			}
 
-		case 0x06, 0x07: // 128-bit Service UUIDs
+		case 0x06, 0x07:
 			for i := 0; i+16 <= len(adData); i += 16 {
-				// Реверсируем байты, так как UUID в BLE передаются в Little-Endian
 				revUUID := make([]byte, 16)
 				for b := 0; b < 16; b++ {
 					revUUID[b] = adData[i+15-b]
@@ -228,25 +271,42 @@ func ParseRawBLE(p string) (*BLEData, error) {
 		case DataTypeServiceData16:
 			if len(adData) >= 2 {
 				uuid := fmt.Sprintf("0x%04X", binary.LittleEndian.Uint16(adData[0:2]))
-				data.ServiceData[uuid] = adData[2:]
+				data.ServiceData[uuid] = append([]byte(nil), adData[2:]...)
 			}
 
 		case DataTypeManufacturer:
 			if len(adData) >= 2 {
-				// Первые 2 байта — ID компании (Apple, Microsoft, Xiaomi и т.д.)
-				data.ManufacturerID = binary.LittleEndian.Uint16(adData[0:2])
-				data.ManufacturerData = adData[2:]
+				mfID := binary.LittleEndian.Uint16(adData[0:2])
+				mfPayload := append([]byte(nil), adData[2:]...)
+
+				data.Manufacturers = append(data.Manufacturers, ManufacturerItem{ID: mfID, Data: mfPayload})
+
+				// Если под индексом [0] оказался Google (0x00E0), а добавленный элемент — другой вендор, меняем их местами
+				if len(data.Manufacturers) > 1 && data.Manufacturers[0].ID == 0x00E0 && mfID != 0x00E0 {
+					last := len(data.Manufacturers) - 1
+					data.Manufacturers[0], data.Manufacturers[last] = data.Manufacturers[last], data.Manufacturers[0]
+				}
+				// Разбор Apple iBeacon (0x004C + префикс 0x02 0x15)
+				if mfID == 0x004C && len(mfPayload) >= 23 && mfPayload[0] == 0x02 && mfPayload[1] == 0x15 {
+					b := mfPayload[2:18]
+					data.IBeacon = &IBeacon{
+						UUID:    fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]),
+						Major:   binary.BigEndian.Uint16(mfPayload[18:20]),
+						Minor:   binary.BigEndian.Uint16(mfPayload[20:22]),
+						TxPower: int8(mfPayload[22]),
+					}
+				}
 			}
 
 		case DataTypeFlags:
 			if len(adData) >= 1 {
 				flagsByte := adData[0]
 				data.Flags = &BLEFlags{
-					LELimitedDiscoverable: (flagsByte & 0x01) != 0, // Bit 0
-					LEGeneralDiscoverable: (flagsByte & 0x02) != 0, // Bit 1
-					BREDRNotSupported:     (flagsByte & 0x04) != 0, // Bit 2
-					SimultaneousLE_BR:     (flagsByte & 0x08) != 0, // Bit 3
-					SimultaneousLE_Host:   (flagsByte & 0x10) != 0, // Bit 4
+					LELimitedDiscoverable: (flagsByte & 0x01) != 0,
+					LEGeneralDiscoverable: (flagsByte & 0x02) != 0,
+					BREDRNotSupported:     (flagsByte & 0x04) != 0,
+					SimultaneousLE_BR:     (flagsByte & 0x08) != 0,
+					SimultaneousLE_Host:   (flagsByte & 0x10) != 0,
 					All:                   flagsByte,
 				}
 			}
@@ -254,29 +314,4 @@ func ParseRawBLE(p string) (*BLEData, error) {
 	}
 
 	return &data, nil
-}
-
-// Разбор Apple iBeacon (Manufacturer ID: 0x004C)
-func ParseIBeacon(manuData []byte) *IBeacon {
-	if len(manuData) < 23 || manuData[0] != 0x02 || manuData[1] != 0x15 {
-		return nil
-	}
-	ib := IBeacon{}
-	// Извлекаем UUID, Major, Minor, TxPower
-	ib.UUID = hex.EncodeToString(manuData[2:18])
-	ib.Major = binary.BigEndian.Uint16(manuData[18:20]) // iBeacon использует BIG endian для Major/Minor!
-	ib.Minor = binary.BigEndian.Uint16(manuData[20:22])
-	ib.TxPower = int8(manuData[22])
-	return &ib
-}
-
-type IBeacon struct {
-	UUID    string
-	Major   uint16
-	Minor   uint16
-	TxPower int8
-}
-
-func (b *IBeacon) String() string {
-	return fmt.Sprintf("iBeacon UUID: %s Major: %d Minor: %d Power at 1m: %d", b.UUID, b.Major, b.Minor, b.TxPower)
 }

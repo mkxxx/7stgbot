@@ -62,6 +62,8 @@ type Config struct {
 	WiFiMACAutoOpenGate           map[string]string
 	WiFiMacNames                  map[string]string
 	MaskedPhones                  map[string]string
+	DeviceIDAutoOpenGate          map[string]string
+	BLESecret                     string
 	LogsTikerMinutes              int64
 	TestLocation                  int
 	LogLocations                  map[string]bool

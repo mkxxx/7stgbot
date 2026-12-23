@@ -624,6 +624,18 @@ Loop:
 				g.KeypadCodesRequests <- sms
 				continue
 			}
+			if _, ok := sms.phoneNumber(); ok {
+				g.KeypadCodesRequests <- sms
+				continue
+			}
+			if _, ok, err := sms.deviceID(); ok {
+				if err != nil {
+					Logger.Errorf("sms %q deviceID is invalid: %v", sms.Sms, err)
+				} else {
+					g.KeypadCodesRequests <- sms
+				}
+				continue
+			}
 			g.sendSystemNotification(fmt.Sprintf("unknown sms format. sent: %s by: %s: text: %q", sms.timestampSent(), name, sms.Sms))
 			g.sendUserNotification(fmt.Sprintf("Неизвестный формат. Отправлено: %s номер: %s: SMS: %q", sms.timestampSent(), maskPhone(phone), sms.Sms))
 
@@ -841,6 +853,7 @@ Loop:
 					sinceLastOpened := now.Sub(time.Unix(0, g.lastOpenedTime.Load()))
 					gateCicleTime := time.Duration(2*cfg.GateOpeningSec+cfg.GateDwellTimeSec) * time.Second
 					if sinceLastOpened < gateCicleTime {
+						g.sendSystemNotification(fmt.Sprintf("IGNORED open command - too soon since the last one: %q %q", cmd.systemNotification, cmd.text))
 						continue
 					}
 				}
@@ -1241,17 +1254,33 @@ func (k *BLEGatekeeper) checkAndOpenFunc(p []*BLETracking, cfg *config.Config, n
 
 func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Config, priority bool) bool {
 	phone, ok := cfg.BTMacAutoOpenGate[bt.MAC]
+	key := bt.MAC
 	if !ok && len(bt.Name) != 0 {
 		for k, ph := range cfg.BTNameAutoOpenGate {
 			if strings.HasPrefix(bt.Name, k) {
 				ok = true
 				phone = ph
+				key = "name:" + bt.Name
 				break
 			}
 		}
 	}
 	if !ok {
-		return false
+		deviceID, deviceTime, valid := bt.DeviceIDAndMinute(cfg.BLESecret)
+		if !valid {
+			return false
+		}
+		now := time.Now()
+		lag := now.Sub(deviceTime)
+		if lag.Abs() > 2*time.Minute {
+			return false
+		}
+		phone, ok = cfg.DeviceIDAutoOpenGate[deviceID]
+		if !ok {
+			return false
+		}
+		key = "dev:" + deviceID
+		priority = true
 	}
 	g := k.g
 	u, ok := g.Phones[phone]
@@ -1259,11 +1288,11 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 		return false
 	}
 	if !g.allowedNow(phone) {
-		g.sendSystemNotification(fmt.Sprintf("%s BLE restricted %s %s", bt.timestamp(), phone, u.name()))
+		g.sendSystemNotification(fmt.Sprintf("%s BLE restricted %s %s %s", key, bt.timestamp(), phone, u.name()))
 		return false
 	}
-	g.openGate(fmt.Sprintf("%s %s", bt.MAC, phone), "", priority)
-	g.sendSystemNotification(fmt.Sprintf("OPENED by BLE: %s (%s)  %s %s", bt.MAC, bt.timestamp(), phone, u.name()))
+	g.openGate(fmt.Sprintf("%s %s", key, phone), "", priority)
+	g.sendSystemNotification(fmt.Sprintf("OPENED by BLE: %s (%s)  %s %s", key, bt.timestamp(), phone, u.name()))
 	ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (1)"}
 	g.gateEvents <- ev
 	g.sendUserNotification(ev.Text)
@@ -1633,41 +1662,56 @@ Loop:
 	for {
 		select {
 		case sms := <-g.KeypadCodesRequests:
-			now := time.Now()
 			if sms.isTempCode() {
-				badKeys := ""
-				s, err := g.Settings.Find(badKeysKey)
-				if err == nil {
-					badKeys = s.ValueString()
-				}
-				length := 6
-				if sms.Sms == "30m" {
-					length = 5
-				}
-				code := generateCode(length, badKeys, codes)
-				kpCode := &gate.KeypadCode{Code: code, RequesterPhone: sms.Phone, CreatedTimeMilli: time.Now().UnixMilli()}
-				hours := sms.tempCodeTTLHours()
-				smsText := ""
-				if hours != 0 {
-					kpCode.TTLMinutes = hours * 60
-					smsText = fmt.Sprintf("код для шлагбаума %s. действителен %d ч с первого ввода", code, hours)
-				} else {
-					kpCode.EndTimeMilli = now.Add(30 * time.Minute).UnixMilli()
-					smsText = fmt.Sprintf("код для шлагбаума %s. действителен 30 мин", code)
-				}
-				err = g.KeypadCodes.Insert(kpCode)
-				if err != nil {
-					Logger.Errorf("error saving to db kpcodes: %v", err)
-					continue
-				}
-				g.sendSMS(sms.Phone, smsText, now.Add(20*time.Minute))
+				g.addKeypadCode(sms, codes)
 				continue
 			}
+			if _, ok := sms.phoneNumber(); ok {
+				// phone TODO
+				continue
+			}
+			if _, ok, err := sms.deviceID(); ok {
+				if err == nil {
+					// deviceID TODO
+				}
+				continue
+			}
+
 		case <-abort:
 			break Loop
 		}
 	}
 
+}
+
+func (g *Gate) addKeypadCode(sms *PhoneSms, codes map[string]bool) {
+	now := time.Now()
+	badKeys := ""
+	s, err := g.Settings.Find(badKeysKey)
+	if err == nil {
+		badKeys = s.ValueString()
+	}
+	length := 6
+	if sms.Sms == "30m" {
+		length = 5
+	}
+	code := generateCode(length, badKeys, codes)
+	kpCode := &gate.KeypadCode{Code: code, RequesterPhone: sms.Phone, CreatedTimeMilli: time.Now().UnixMilli()}
+	hours := sms.tempCodeTTLHours()
+	smsText := ""
+	if hours != 0 {
+		kpCode.TTLMinutes = hours * 60
+		smsText = fmt.Sprintf("код для шлагбаума %s. действителен %d ч с первого ввода", code, hours)
+	} else {
+		kpCode.EndTimeMilli = now.Add(30 * time.Minute).UnixMilli()
+		smsText = fmt.Sprintf("код для шлагбаума %s. действителен 30 мин", code)
+	}
+	err = g.KeypadCodes.Insert(kpCode)
+	if err != nil {
+		Logger.Errorf("error saving to db kpcodes: %v", err)
+		return
+	}
+	g.sendSMS(sms.Phone, smsText, now.Add(20*time.Minute))
 }
 
 func generateCode(length int, badKeys string, codes map[string]bool) string {
@@ -2195,7 +2239,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 				g.sendSystemNotification(fmt.Sprintf("keypad code: user restricted %s %s", c.Code, u.name()))
 				return Err403Forbidden
 			}
-			g.openGate(fmt.Sprintf("keypad %s", c.Code), "",  true)
+			g.openGate(fmt.Sprintf("keypad %s", c.Code), "", true)
 			g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s %s", c.Code, u.name(), time.Now().In(Location).Format("15:04:05")))
 			ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (код)"}
 			g.gateEvents <- ev

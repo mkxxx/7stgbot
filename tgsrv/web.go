@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,6 +122,29 @@ func (s *PhoneSms) tempCodeTTLHours() int {
 		return 16
 	}
 	return 0
+}
+
+func (s *PhoneSms) phoneNumber() (string, bool) {
+	phone := s.Sms
+	phone = strings.ReplaceAll(phone, " ", "")
+	phone = strings.ReplaceAll(phone, "+", "")
+	phone = strings.ReplaceAll(phone, "-", "")
+	phone = strings.ReplaceAll(phone, "(", "")
+	phone = strings.ReplaceAll(phone, ")", "")
+	if !(len(phone) == 11 && (strings.HasPrefix(phone, "79") || strings.HasPrefix(phone, "89")) && digitsRE.MatchString(phone)) {
+		return "", false
+	}
+	return "7" + phone[1:], true
+}
+
+func (s *PhoneSms) deviceID() (string, bool, error) {
+	text := strings.TrimSpace(s.Sms)
+	if !(len(text) == 28 && strings.HasPrefix(text, "BLEDeviceID:")) {
+		return "", false, nil
+	}
+	deviceID := text[9:]
+	_, err := hex.DecodeString(deviceID)
+	return deviceID, true, err
 }
 
 type OpenTime struct {

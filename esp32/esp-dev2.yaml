@@ -14,6 +14,9 @@ esp32:
       CONFIG_ESP_TASK_WDT_TIMEOUT_S: "10"
       CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH: "y"
 
+#esp32_ble:
+#  io_capability: none
+#  max_connections: 3
 
 # Enable logging
 logger:
@@ -29,7 +32,7 @@ wifi:
   # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
     ssid: "Esp-Dev Fallback Hotspot"
-    password: "m9m4JC25zOFp"
+    password: !secret wifi_esp_password
   
   power_save_mode: LIGHT   # добавить — снизит потребление
 
@@ -52,12 +55,12 @@ time:
 # Enable Home Assistant API
 api:
   encryption:
-    key: "uFwvU7z34lp8dSIUtEPJMrKqZRpweJd6jVaERixMH2Q="
+    key: !secret api_key
   reboot_timeout: 0s
 
 ota:
   - platform: esphome
-    password: "5dd5707dac89d6da48461c66493db01a"
+    password: !secret ota_password
 
 captive_portal:
 
@@ -253,11 +256,14 @@ interval:
       - lambda: |-
           if (id(ble_queue).empty()) return;
 
+          bool has_urgent = id(ble_queue)[0].count("urgent") > 0;
           unsigned long now = millis();
-          if (now >= id(last_batch_send_time)) {
-            if (now - id(last_batch_send_time) < 3500) return;
-          } else {
-            if ((0xFFFFFFFF - id(last_batch_send_time) + now) < 3500) return;
+          if (!has_urgent) {
+            if (now >= id(last_batch_send_time)) {
+              if (now - id(last_batch_send_time) < 3500) return;
+            } else {
+              if ((0xFFFFFFFF - id(last_batch_send_time) + now) < 3500) return;
+            }
           }
           id(last_batch_send_time) = now;
 
@@ -269,6 +275,8 @@ interval:
             json_payload += "{";
             bool first = true;
             for (auto const& [key, val] : current_batch[i]) {
+              if (key == "urgent") continue;
+
               if (!first) json_payload += ",";
               
               json_payload += "\"" + key + "\":";
@@ -290,13 +298,47 @@ interval:
 
           id(send_batch_script).execute(json_payload);
 
+#esp32_ble_server:
+#  on_connect:
+#    then:
+#      - lambda: |-
+#          ESP_LOGD("ble_gate", "Клиент подключился!");
+#  services:
+#    - uuid: "6E400001-B5A3-F393-E0A9-E50E24DCCA9E" # Nordic UART Service
+#      advertise: true
+#      characteristics:
+#        # Характеристика RX (телефон пишет сюда -> ESP32 принимает)
+#        - uuid: "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
+#          id: gate_rx_char
+#          write: true
+#          write_no_response: true
+#          on_write:
+#            then:
+#              - lambda: |-
+#                  std::string key(x.begin(), x.end());
+#                  ESP_LOGD("ble_gate", "Получен ключ: %s", key.c_str());
+#                  if (key == "79000010203") {
+#                    id(relay_pulse_19s).execute();
+#                    id(ble_send_msg)->execute("Vorota otkryty!");
+#                  } else {
+#                    id(ble_send_msg)->execute("Nevernyj klyuch!");
+#                  }
+#
+#        # Характеристика TX (нужна терминалу для инициализации канала ответа)
+#        - uuid: "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
+#          id: gate_tx_char
+#          read: true
+#          notify: true
 
 esp32_ble_tracker:
+  scan_parameters:
+    interval: 320ms # Увеличиваем интервал, чтобы дать Wi-Fi больше времени на стабильную работу
+    window: 80ms    # Доля сканирования снижается до 25%, что разгружает очередь пакетов и память
+    active: true    # Включаем запрос SCAN_RSP для получения имени устройства
+
   on_ble_advertise:
     - then:
         - lambda: |-
-            if (id(ble_queue).size() > 40) return;
-
             std::string mac = x.address_str();
 
             if (mac == "E5:2A:1A:F9:4F:92" || 
@@ -307,34 +349,79 @@ esp32_ble_tracker:
               id(current_location) = "100";
               return;
             }
-            if (id(offline)) {
+            static constexpr std::string_view ALLOWED_MACS =
+            "5B:0B:2D:AC:B1:E7 "
+            "5B:00:DF:94:DD:1C "
+            "39:EC:26:C6:1C:F6 "
+            "79:01:7B:7D:98:93 "
+            "5B:AF:01:DE:4F:9B "
+            "1C:64:F0:2C:F5:46 "
+            "41:42:D6:1C:30:6F "
+            "B8:59:C8:26:28:38 "
+            "80:CC:12:D7:D4:09 "
+            "5B:3F:F8:60:0F:A6 "
+            "5B:D9:20:E2:78:35 "
+            "0C:B7:89:14:26:AB "
+            "1C:79:2D:22:B3:C4 "
+            "FE:77:26:D7:AF:CB "
+            "B1:32:65:5D:53:25 "
+            "0C:B7:89:C1:69:4E "
+            "5B:0C:03:40:A4:00 "
+            "12:4E:9D:A7:4A:48 "
+            "10:39:17:0E:3C:74 "
+            "70:26:05:DD:FB:CD "
+            "D0:10:4E:55:47:58";
+
+            bool listed = mac.size() == 17 && ALLOWED_MACS.find(mac) != std::string_view::npos;
+            auto is_offline = id(offline);
+            if (is_offline) {
               if (id(relay_1).state) return;
 
-              if (mac == "5B:0B:2D:AC:B1:E7" || 
-                  mac == "5B:00:DF:94:DD:1C" || 
-                  mac == "39:EC:26:C6:1C:F6" || 
-                  mac == "79:01:7B:7D:98:93" || 
-                  mac == "5B:AF:01:DE:4F:9B" || 
-                  mac == "1C:64:F0:2C:F5:46" || 
-                  mac == "41:42:D6:1C:30:6F" || 
-                  mac == "B8:59:C8:26:28:38" || 
-                  mac == "80:CC:12:D7:D4:09" || 
-                  mac == "5B:3F:F8:60:0F:A6" || 
-                  mac == "5B:D9:20:E2:78:35" || 
-                  mac == "0C:B7:89:14:26:AB" || 
-                  mac == "1C:79:2D:22:B3:C4" || 
-                  mac == "FE:77:26:D7:AF:CB" || 
-                  mac == "B1:32:65:5D:53:25" || 
-                  mac == "0C:B7:89:C1:69:4E" || 
-                  mac == "5B:0C:03:40:A4:00" || 
-                  mac == "12:4E:9D:A7:4A:48" || 
-                  mac == "10:39:17:0E:3C:74" || 
-                  mac == "70:26:05:DD:FB:CD" || 
-                  mac == "D0:10:4E:55:47:58") {
-  
+              if (listed) {
                 id(relay_pulse_19s).execute();
                 return;
               }
+            }
+            uint16_t cid = 0;
+            std::string device_id;
+            std::string device_time_min;
+            std::string device_sign;
+            auto m_datas = x.get_manufacturer_datas();
+            if (!m_datas.empty()) {
+              // 1. Получаем базовую структуру ESP-IDF из объекта ESPBTUUID
+              esp_bt_uuid_t raw_uuid = m_datas[0].uuid.get_uuid();
+              // 2. Безопасно извлекаем 16-битное значение
+              cid = raw_uuid.uuid.uuid16;
+              if (cid == 65507 && m_datas[0].data.size() == 19) {
+                device_id = format_hex(m_datas[0].data.data(), 8);
+                device_time_min = format_hex(m_datas[0].data.data() + 8, 3);
+                device_sign = format_hex(m_datas[0].data.data() + 11, 8);
+
+                // ESP_LOGD("ble", "device_id: %s device_time_min: %s device_sign: %s", device_id.c_str(), device_time_min.c_str(), device_sign.c_str());
+                static constexpr std::string_view ALLOWED_DEVICE_IDS =
+                "55740fbcd27087c6 ";   
+                if (!listed) {
+                  listed = device_id.size() == 16 && ALLOWED_DEVICE_IDS.find(device_id) != std::string_view::npos;
+                  if (listed && is_offline) {
+                    if (id(relay_1).state) return;
+
+                    bool valid = true;
+                    if (id(sntp_time).now().is_valid()) {
+                      int64_t now_rel_min = (static_cast<int64_t>(id(sntp_time).now().timestamp) / 60) - 29964000;
+                      int64_t pkt_rel_min = std::strtoll(device_time_min.c_str(), nullptr, 16);
+                      int64_t diff_min = now_rel_min - pkt_rel_min;
+                      valid = std::abs(diff_min) <= 1;
+                    }
+                    if (valid) {
+                      id(relay_pulse_19s).execute();
+                      return;
+                    }
+                  }                  
+                }             
+              }
+            }
+            if (!listed) {
+              if (id(ble_queue).size() > 40) return;
             }
             unsigned long now = millis();
 
@@ -353,38 +440,30 @@ esp32_ble_tracker:
             device["location"] = id(current_location);
             device["count"] = std::to_string(total_count);
 
-            auto ibeacon = x.get_ibeacon();
-            if (ibeacon.has_value()) {
-              device["uuid"] = ibeacon->get_uuid().to_string();
-            }
-            auto m_datas = x.get_manufacturer_datas();
-            if (!m_datas.empty()) {
-              // 1. Получаем базовую структуру ESP-IDF из объекта ESPBTUUID
-              esp_bt_uuid_t raw_uuid = m_datas[0].uuid.get_uuid();
-              
-              // 2. Безопасно извлекаем 16-битное значение
-              uint16_t cid = raw_uuid.uuid.uuid16;
-              device["company_id"] = std::to_string(cid);
-            } else {
-              device["company_id"] = "0";
-            }
+            // в raw это есть
+            // auto ibeacon = x.get_ibeacon();
+            // if (ibeacon.has_value()) {
+            //   device["uuid"] = ibeacon->get_uuid().to_string();
+            // }
+            device["company_id"] = std::to_string(cid);
             if (id(sntp_time).now().is_valid()) {
               device["time"] = std::to_string(id(sntp_time).now().timestamp);
             }
-            auto sr = x.get_scan_result();
-            size_t packet_len = 0;
-
-            // Определяем, какой именно пакет пришел, и берем его реальную длину
-            if (sr.scan_rsp_len > 0) {
-              packet_len = sr.scan_rsp_len;
+            if (!device_id.empty()) {
+              device["device_id"] = device_id;
+              device["device_time_min"] = device_time_min;
+              device["device_sign"] = device_sign;
             } else {
-              packet_len = sr.adv_data_len;
+              auto sr = x.get_scan_result();
+              device["raw"] = format_hex(sr.ble_adv, sr.adv_data_len + sr.scan_rsp_len);
             }
-            // Формируем hex-строку строго по размеру полезных GAP-данных
-            std::string raw_hex = format_hex(sr.ble_adv, packet_len);
-            device["raw"] = raw_hex;
+            if (listed) {
+              device["urgent"] = "1";
+              id(ble_queue).insert(id(ble_queue).begin(), device);
+            } else {
+              id(ble_queue).push_back(device);
+            }
 
-            id(ble_queue).push_back(device);
 
 script:
   - id: beep_short
@@ -505,6 +584,14 @@ script:
       - delay: 19s
       - switch.turn_off: relay_1
 
+#  - id: ble_send_msg
+#    parameters:
+#      message: string
+#    then:
+#      - lambda: |-
+#          std::string out = message + "\r\n";
+#          id(gate_tx_char)->set_value(out);
+#          id(gate_tx_char)->notify();
 
 matrix_keypad:
   id: my_keypad

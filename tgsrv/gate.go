@@ -37,6 +37,8 @@ import (
 	"github.com/AnthonyHewins/gotfy"
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -101,6 +103,7 @@ type Gate struct {
 	MattermostUsers        gate.MattermostUsersDAO
 	Entities               gate.EntitiesDAO
 	Settings               gate.SettingsDAO
+	DB                     *gorm.DB
 	SettingsPubSub         SettingsPubSub
 	SMSSession             map[int]*gate.SMS
 	Stored                 chan struct{}
@@ -320,7 +323,7 @@ func PalesUserFromCsv(row []string, cols map[string]int) *PalESUser {
 	return u
 }
 
-func (g *Gate) Init(cfg *config.Config, db *sql.DB) {
+func (g *Gate) Init(cfg *config.Config, db *sql.DB, db2 *gorm.DB) {
 	g.Cfg = cfg
 	g.ProxyUrl = cfg.ProxyUrl
 	g.PalesPortalUser = cfg.PalesPortalUser
@@ -340,6 +343,7 @@ func (g *Gate) Init(cfg *config.Config, db *sql.DB) {
 	g.MattermostUsers = gate.NewMattermostUsers(db)
 	g.Entities = gate.NewEntities(db)
 	g.Settings = gate.NewSettings(db)
+	g.DB = db2
 	g.Stored = make(chan struct{}, 8)
 	g.TelegramNotification = make(chan *Notification, 128)
 	g.GateCommands = make(chan *GateCommandAndText, 4)
@@ -364,6 +368,8 @@ func (g *Gate) Init(cfg *config.Config, db *sql.DB) {
 	g.schedule = make(chan map[string]int, 1)
 	g.bleSchedule = make(chan map[string]int, 1)
 	g.gateEvents = make(chan GateEvent, 4)
+
+	db2.AutoMigrate(&DeviceID{}, &RequestedGuestPhone{})
 }
 
 type PalEsTimeGroups struct {
@@ -588,7 +594,7 @@ Loop:
 	for {
 		select {
 		case sms := <-g.phoneSmses:
-			phone := strings.TrimPrefix(sms.Phone, "+")
+			phone := sms.PhoneDigitsOnly()
 			if len(phone) != 11 || !digitsRE.MatchString(phone) {
 				continue
 			}
@@ -1255,6 +1261,7 @@ func (k *BLEGatekeeper) checkAndOpenFunc(p []*BLETracking, cfg *config.Config, n
 func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Config, priority bool) bool {
 	phone, ok := cfg.BTMacAutoOpenGate[bt.MAC]
 	key := bt.MAC
+	g := k.g
 	if !ok && len(bt.Name) != 0 {
 		for k, ph := range cfg.BTNameAutoOpenGate {
 			if strings.HasPrefix(bt.Name, k) {
@@ -1265,24 +1272,34 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 			}
 		}
 	}
-	if !ok {
+	switch {
+	case !ok:
 		deviceID, deviceTime, valid := bt.DeviceIDAndMinute(cfg.BLESecret)
 		if !valid {
-			return false
+			break
 		}
 		now := time.Now()
 		lag := now.Sub(deviceTime)
 		if lag.Abs() > 2*time.Minute {
-			return false
+			break
 		}
-		phone, ok = cfg.DeviceIDAutoOpenGate[deviceID]
-		if !ok {
-			return false
+		ctx := context.Background()
+		devIDs, err := gorm.G[DeviceID](g.DB).Where("id = ?", deviceID).Find(ctx)
+		if err != nil {
+			Logger.Errorf("DB error: %v", err)
+			break
 		}
+		if len(devIDs) == 0 {
+			break
+		}
+		phone = devIDs[0].Phone
+		ok = true
 		key = "dev:" + deviceID
 		priority = true
 	}
-	g := k.g
+	if !ok {
+		return false
+	}
 	u, ok := g.Phones[phone]
 	if !ok {
 		return false
@@ -1397,6 +1414,7 @@ func (g *Gate) handlingBLETracking(abort chan struct{}, cfg *config.Config, cfgS
 			sch = NewOpenSchedule(m)
 		}
 	}
+
 	bleAggr := make(map[string]*bleCount)
 	wifiConnections := make(map[string]*NetworkClientInfo)
 Loop:
@@ -1666,13 +1684,21 @@ Loop:
 				g.addKeypadCode(sms, codes)
 				continue
 			}
-			if _, ok := sms.phoneNumber(); ok {
-				// phone TODO
+			if phone, ok := sms.phoneNumber(); ok {
+				ph := RequestedGuestPhone{GuestPhone: phone, Phone: sms.PhoneDigitsOnly(), CreatedAt: time.Now().Unix()}
+				err := g.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ph).Error
+				if err != nil {
+					Logger.Errorf("update RequestedGuestPhone error: %v", err)
+				}
 				continue
 			}
-			if _, ok, err := sms.deviceID(); ok {
+			if deviceID, ok, err := sms.deviceID(); ok {
 				if err == nil {
-					// deviceID TODO
+					did := DeviceID{ID: deviceID, Phone: sms.PhoneDigitsOnly(), CreatedAt: time.Now().Unix()}
+					err := g.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&did).Error
+					if err != nil {
+						Logger.Errorf("update DeviceID error: %v", err)
+					}
 				}
 				continue
 			}

@@ -9,6 +9,8 @@ import (
 	"encoding/csv"
 	"flag"
 	"fmt"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 	"io"
 	"log"
 	"os"
@@ -92,7 +94,12 @@ func main() {
 	if err != nil {
 		logger.Errorf("open %s error: %v", dbName, err)
 	}
-
+	const db2Name = "gate2.db"
+	db2, err := gorm.Open(sqlite.Open(db2Name), &gorm.Config{})
+	if err != nil {
+		logger.Errorf("open %s error: %v", db2Name, err)
+		return
+	}
 	var emailClient *tgsrv.EmailClient
 	var u, p string
 	if len(user) != 0 {
@@ -169,7 +176,7 @@ func main() {
 			g.PalESPortalUserToken.Store(s)
 		}
 	})
-	g.Init(&cfg, db)
+	g.Init(&cfg, db, db2)
 
 	ws := tgsrv.StartWebServer(cfg.Port, cfg.StaticDir, cfgDir, cfg.QR, cfg.Price, cfg.Coef, abort, pinger, &g, &cfg, cfgSub)
 

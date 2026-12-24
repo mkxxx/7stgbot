@@ -2,11 +2,14 @@ package tgsrv
 
 import (
 	"7stgbot/config"
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"gorm.io/driver/sqlite"
+	"gorm.io/gorm"
 )
 
 func TestBTMacsFromTOML(t *testing.T) {
@@ -495,6 +498,31 @@ func TestCheckAndOpen2(t *testing.T) {
 			})
 		if got != tt.want {
 			t.Errorf("got %v, want %v for test[%d]", got, tt.want, i)
+		}
+	}
+}
+
+func BenchmarkGORM(b *testing.B) {
+	const db2Name = "../gate2.db"
+	db, err := gorm.Open(sqlite.Open(db2Name), &gorm.Config{})
+	if err != nil {
+		b.Errorf("open %s error: %v", db2Name, err)
+		return
+	}
+	for b.Loop() {
+		{
+			ctx := context.Background()
+			_, err := gorm.G[DeviceID](db).Where("id = ?", "1234567890123456").Find(ctx)
+			if err != nil {
+				b.Errorf("%v", err)
+			}
+		}
+		{
+			ctx := context.Background()
+			_, err := gorm.G[DeviceID](db).Where("id = ?", "12345678901234561").Find(ctx)
+			if err != nil {
+				b.Errorf("%v", err)
+			}
 		}
 	}
 }

@@ -96,6 +96,10 @@ type PhoneSms struct {
 	SentUnixTime string `json:"timestamp_sent"`
 }
 
+func (s *PhoneSms) PhoneDigitsOnly() string {
+	return strings.TrimPrefix(s.Phone, "+")
+}
+
 func (s *PhoneSms) timestampSent() string {
 	unix, err := strconv.Atoi(s.SentUnixTime)
 	if err != nil {
@@ -142,7 +146,7 @@ func (s *PhoneSms) deviceID() (string, bool, error) {
 	if !(len(text) == 28 && strings.HasPrefix(text, "BLEDeviceID:")) {
 		return "", false, nil
 	}
-	deviceID := text[9:]
+	deviceID := text[12:]
 	_, err := hex.DecodeString(deviceID)
 	return deviceID, true, err
 }

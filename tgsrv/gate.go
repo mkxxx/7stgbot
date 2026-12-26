@@ -61,7 +61,7 @@ const (
 )
 
 var (
-	phoneRegex = regexp.MustCompile(`^((?:\+7|8)[\s-]*(?:\([\s-]*\d[\s-]*\d[\s-]*\d[\s-]*\)|\d[\s-]*\d[\s-]*\d)(?:[\s-]*\d){7})(.*)$`)
+	phoneRegex = regexp.MustCompile(`^(?:(.*\D)|)((?:\+7|8)(?: *\((?: *\d){3} *\)|[ -]*\d(?:[ -]*\d){2})[ -]*\d(?:[ -]*\d){6})(?:(\D.*)|)$`)
 )
 
 type GateCommandAndText struct {
@@ -514,8 +514,20 @@ Loop:
 		select {
 		case call := <-g.phoneCalls:
 			phone := strings.TrimPrefix(call.Phone, "+")
+			outPhone := phone
 			_, ok := g.Phones[phone]
 			if call.CalledNumber == g.GateOpenNumber {
+				if !ok {
+					ph := g.findRequestedGuestPhone(phone)
+					now := time.Now()
+					ok = ph.IsActive(now)
+					if ok {
+						outPhone = ph.Phone + "/" + phone
+						phone = ph.Phone
+						ph.Opened(now)
+						g.DB.Save(ph)
+					}
+				}
 				if !ok {
 					g.sendSystemNotification(fmt.Sprintf("%s %s uknown", call.timestamp(), phone))
 					g.sendSMS(phone, "Ваш номер не зарегистрирован в реестре шлагбаума. Обратитесь в правление.",
@@ -523,21 +535,21 @@ Loop:
 					continue
 				}
 				if !g.allowedNow(phone) {
-					g.sendSystemNotification(fmt.Sprintf("%s dial2 restricted %s %s", call.timestamp(), phone, g.userName(phone, "")))
+					g.sendSystemNotification(fmt.Sprintf("%s dial2 restricted %s %s", call.timestamp(), outPhone, g.userName(phone, "")))
 					continue
 				}
 				if time.Since(gateTime) < 10*time.Second {
-					g.sendSystemNotification(fmt.Sprintf("%s dial2 ok, opening already in action %s %s", call.timestamp(), phone, g.userName(phone, "")))
+					g.sendSystemNotification(fmt.Sprintf("%s dial2 ok, opening already in action %s %s", call.timestamp(), outPhone, g.userName(phone, "")))
 					continue
 				}
 				gateTime = time.Now()
 				elapsed := time.Since(call.time())
 				if elapsed > 20*time.Second {
-					g.sendSystemNotification(fmt.Sprintf("%s dial2 ok, but call is overdue %d s  %s %s", call.timestamp(), elapsed/time.Second, phone, g.userName(phone, "")))
+					g.sendSystemNotification(fmt.Sprintf("%s dial2 ok, but call is overdue %d s  %s %s", call.timestamp(), elapsed/time.Second, outPhone, g.userName(phone, "")))
 					continue
 				}
-				g.openGate(phone, "", true)
-				g.sendSystemNotification(fmt.Sprintf("OPENED %s dial2  %s %s", call.timestamp(), phone, g.userName(phone, "")))
+				g.openGate(outPhone, "", true)
+				g.sendSystemNotification(fmt.Sprintf("OPENED %s dial2  %s %s", call.timestamp(), outPhone, g.userName(phone, "")))
 				ev := GateEvent{Phone: phone, Text: "Шлагбаум открывается... (звонок)"}
 				g.gateEvents <- ev
 				g.sendUserNotification(ev.Text)
@@ -559,6 +571,20 @@ Loop:
 			break Loop
 		}
 	}
+}
+
+func (g *Gate) findRequestedGuestPhone(phone string) *RequestedGuestPhone {
+	ctx := context.Background()
+	phs, err := gorm.G[RequestedGuestPhone](g.DB).Where("guest_phone = ?", phone).Find(ctx)
+	if err != nil {
+		Logger.Errorf("%v", err)
+		return nil
+	}
+	if len(phs) == 0 {
+		return nil
+	}
+	ph := &phs[0]
+	return ph
 }
 
 func (g *Gate) allowedNow(phone string) bool {
@@ -630,7 +656,7 @@ Loop:
 				g.KeypadCodesRequests <- sms
 				continue
 			}
-			if _, ok := sms.phoneNumber(); ok {
+			if _, _, ok := sms.phoneNumber(); ok {
 				g.KeypadCodesRequests <- sms
 				continue
 			}
@@ -1684,11 +1710,32 @@ Loop:
 				g.addKeypadCode(sms, codes)
 				continue
 			}
-			if phone, ok := sms.phoneNumber(); ok {
-				ph := RequestedGuestPhone{GuestPhone: phone, Phone: sms.PhoneDigitsOnly(), CreatedAt: time.Now().Unix()}
-				err := g.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ph).Error
-				if err != nil {
-					Logger.Errorf("update RequestedGuestPhone error: %v", err)
+			if remove, phone, ok := sms.phoneNumber(); ok {
+				if remove {
+					ctx := context.Background()
+					n, err := gorm.G[RequestedGuestPhone](g.DB).Where("guest_phone = ?", phone).Delete(ctx)
+					if err != nil {
+						Logger.Errorf("delete RequestedGuestPhone error: %v", err)
+					} else {
+						if n == 0 {
+							Logger.Debugf("delete RequestedGuestPhone: %s is not found in DB", phone)
+						} else {
+							Logger.Debugf("deleted RequestedGuestPhone: %s", phone)
+						}
+					}
+				} else {
+					now := time.Now()
+					ph := RequestedGuestPhone{
+						GuestPhone:       phone,
+						Phone:            sms.PhoneDigitsOnly(),
+						CreatedAt:        now.Unix(),
+						HoursBeforeFirst: 40,
+						HoursAfterFirst:  16,
+					}
+					err := g.DB.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ph).Error
+					if err != nil {
+						Logger.Errorf("update RequestedGuestPhone error: %v", err)
+					}
 				}
 				continue
 			}
@@ -2696,7 +2743,7 @@ type AutomateReq struct {
 	HostNumber string  `json:"host_number"`
 }
 
-func (r *AutomateReq) time() time.Time {
+func (r *AutomateReq) Time() time.Time {
 	return time.UnixMilli(int64(math.Round(r.TimeMilli * 1000)))
 }
 
@@ -2979,7 +3026,7 @@ func (g *Gate) doHandleMattermostSysCommand(cmd, args string) (res any, err erro
 		return "updated", nil
 
 	case "/7_sms":
-		phone, sms, relevance := parseSMS(args)
+		phone, sms, relevance := parseMattermostSMSCmd(args)
 		if sms == "" {
 			return "usage: /7_sms [<duration>] <phone> <text>", nil
 		}
@@ -2995,29 +3042,54 @@ func (g *Gate) doHandleMattermostSysCommand(cmd, args string) (res any, err erro
 		g.sendSMS(phone, sms, time.Now().Add(relevance))
 		return "saved for sending", nil
 
+	case "/7_as_sms":
+		phone, sms := parseMattermostAsSMSCmd(args)
+		if sms == "" {
+			return "usage: /7_as_sms <phone> <sms>", nil
+		}
+		phone, ok := normalizePhone(phone)
+		if !ok {
+			return fmt.Sprintf("phone must start with +7,7,8, and be exactly 11 digits long. %q is invalid.", phone), nil
+		}
+		g.phoneSmses <- &PhoneSms{Phone: phone, Sms: sms, SentUnixTime: strconv.Itoa(int(time.Now().Unix()))}
+		return "as received sms", nil
+
 	default:
 		return "", ErrNotFound
 	}
 }
 
-func parseSMS(args string) (phone, sms string, relevance time.Duration) {
-	args = strings.TrimSpace(args)
-	aa := strings.SplitN(args, " ", 2)
-	if len(aa) != 2 {
+func parseMattermostSMSCmd(args string) (phone, sms string, relevance time.Duration) {
+	matches := phoneRegex.FindStringSubmatch(strings.TrimSpace(args))
+	if len(matches) != 4 {
 		return
 	}
-	d, err := time.ParseDuration(aa[0])
-	if err == nil {
-		relevance = d
-		args = strings.TrimSpace(aa[1])
+	durationStr := strings.TrimSpace(matches[1])
+	if durationStr != "" {
+		d, err := time.ParseDuration(durationStr)
+		if err == nil {
+			relevance = d
+		} else {
+			return
+		}
 	}
-	matches := phoneRegex.FindStringSubmatch(args)
-	if len(matches) != 3 {
+	cleaner := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
+	phone = cleaner.Replace(matches[2])
+	sms = strings.TrimSpace(matches[3])
+	return
+}
+
+func parseMattermostAsSMSCmd(args string) (phone, sms string) {
+	matches := phoneRegex.FindStringSubmatch(strings.TrimSpace(args))
+	if len(matches) != 4 {
+		return
+	}
+	if strings.TrimSpace(matches[1]) != "" {
 		return
 	}
 	cleaner := strings.NewReplacer(" ", "", "-", "", "(", "", ")", "")
-	phone = cleaner.Replace(matches[1])
-	sms = strings.TrimSpace(matches[2])
+	phone = cleaner.Replace(matches[2])
+	sms = strings.TrimSpace(matches[3])
 	return
 }
 
@@ -3041,14 +3113,8 @@ func (g *Gate) handleMattermostUserCommand(req MattermostRequest, urlPath string
 		}
 		phone := text[:i]
 		code := text[i+1:]
-		replacer := strings.NewReplacer("+", "", "(", "", ")", "", "-", "", " ", "")
-		phone = replacer.Replace(phone)
-		if phone[:1] == "8" {
-			phone = "7" + phone[1:]
-		} else if phone[:1] != "7" {
-			phone = "7" + phone
-		}
-		if len(phone) != 11 {
+		phone, ok := normalizePhone(phone)
+		if !ok {
 			encoder.Encode(NewMattermostResponse("номер телефона не распознан", g.Cfg.SiteDomain))
 			return
 		}
@@ -3102,4 +3168,18 @@ func (g *Gate) handleMattermostUserCommand(req MattermostRequest, urlPath string
 		encoder.Encode(NewMattermostResponse("Ваш номер телефона изменен.", g.Cfg.SiteDomain))
 
 	}
+}
+
+func normalizePhone(phone string) (ph string, ok bool) {
+	replacer := strings.NewReplacer("+", "", "(", "", ")", "", "-", "", " ", "")
+	ph = replacer.Replace(phone)
+	if ph[:1] == "8" {
+		ph = "7" + ph[1:]
+	} else if ph[:1] != "7" {
+		ph = "7" + ph
+	}
+	if len(ph) != 11 || !digitsRE.MatchString(ph) {
+		return phone, false
+	}
+	return ph, true
 }

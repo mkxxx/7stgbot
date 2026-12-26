@@ -443,12 +443,15 @@ func TestParseSMS(t *testing.T) {
 		{"+79990010705 hi", "+79990010705", "hi", 0},
 		{"1h  +79990010705 hi", "+79990010705", "hi", time.Hour},
 		{"+7  ( 999 )  001- 07-0 5   hi", "+79990010705", "hi", 0},
-		{"8  ( 999 )  001- 07-0 5   привет как дела?", "89990010705", "привет как дела?", 0},
+		{"8  ( 9 9 9 )  001- 07-0 5   привет как дела?", "89990010705", "привет как дела?", 0},
+		{"8   9 9 9   001- 07-0 5   привет как дела?", "89990010705", "привет как дела?", 0},
+		{"8   9 9 9   -0-0-1- 07-0 5   привет как дела?", "89990010705", "привет как дела?", 0},
+		{"8 -- ( 999 )  001- 07-0 5   привет", "", "", 0},
 	}
-	for _, tt := range tests {
-		phone, sms, relevance := parseSMS(tt.args)
+	for i, tt := range tests {
+		phone, sms, relevance := parseMattermostSMSCmd(tt.args)
 		if phone != tt.phone || sms != tt.sms || relevance != tt.relevance {
-			t.Errorf("got %s %s %v, want %s %s %v", phone, sms, relevance, tt.phone, tt.sms, tt.relevance)
+			t.Errorf("%d: got %s %s %v, want %s %s %v", i, phone, sms, relevance, tt.phone, tt.sms, tt.relevance)
 		}
 	}
 }

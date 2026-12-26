@@ -279,7 +279,7 @@ func (b *ChatBroker) handleSmsSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	sms := CodeSMS{Phone: normalizePhone(req.Phone)}
+	sms := CodeSMS{Phone: normalizePhoneInput(req.Phone)}
 	exists, _ := b.g.Entities.Load(&sms)
 	if !exists || !sms.Actual(now) {
 		sms.Code = generateSMSCode()
@@ -314,7 +314,7 @@ func (b *ChatBroker) handleSmsVerify(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Неверный код", http.StatusUnauthorized)
 		return
 	}
-	phone := normalizePhone(req.Phone)
+	phone := normalizePhoneInput(req.Phone)
 	sms := CodeSMS{Phone: phone}
 	ok, _ := b.g.Entities.Load(&sms)
 	if !ok || req.Code != sms.Code {
@@ -325,7 +325,7 @@ func (b *ChatBroker) handleSmsVerify(w http.ResponseWriter, r *http.Request) {
 	if ok, _ := b.g.Entities.Load(&u); !ok {
 		b.g.Entities.Insert(&u)
 	}
-	s := HTTPSession{Token: cookie.Value, Phone: normalizePhone(phone)}
+	s := HTTPSession{Token: cookie.Value, Phone: normalizePhoneInput(phone)}
 	b.g.Entities.Insert(&s)
 	w.WriteHeader(http.StatusOK)
 	b.auth <- ChatAuthorization{token: s.Token, phone: s.Phone}
@@ -414,7 +414,7 @@ func (b *ChatBroker) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Некорректный запрос. Укажите номер телефона.", http.StatusBadRequest)
 		return
 	}
-	targetUser := WebUser{Phone: normalizePhone(req.Phone)}
+	targetUser := WebUser{Phone: normalizePhoneInput(req.Phone)}
 	exists, _ := b.g.Entities.Load(&targetUser)
 	if !exists || len(targetUser.Credentials) == 0 {
 		http.Error(w, "Пользователь не найден или не настроил Passkey", http.StatusNotFound)
@@ -488,7 +488,7 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Доступ запрещен. Авторизуйтесь.", http.StatusForbidden)
 		return
 	}
-	phone = normalizePhone(phone)[1:]
+	phone = normalizePhoneInput(phone)[1:]
 	u, ok := b.g.Phones[phone]
 	if !ok {
 		http.Error(w, "Вы не зарегестрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
@@ -517,7 +517,7 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func normalizePhone(phone string) string {
+func normalizePhoneInput(phone string) string {
 	phone = notDigitRE.ReplaceAllString(phone, "")
 	if strings.HasPrefix(phone, "8") {
 		return "+7" + phone[1:]

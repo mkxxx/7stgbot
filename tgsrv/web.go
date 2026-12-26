@@ -83,7 +83,7 @@ type PhoneCall struct {
 
 func (c *PhoneCall) time() time.Time {
 	seconds := int64(c.UnixTime)
-	return time.Unix(seconds, int64((c.UnixTime-float64(seconds))*float64(time.Nanosecond)))
+	return time.Unix(seconds, int64((c.UnixTime-float64(seconds))*float64(time.Second)))
 }
 
 func (c *PhoneCall) timestamp() string {
@@ -128,17 +128,14 @@ func (s *PhoneSms) tempCodeTTLHours() int {
 	return 0
 }
 
-func (s *PhoneSms) phoneNumber() (string, bool) {
-	phone := s.Sms
-	phone = strings.ReplaceAll(phone, " ", "")
-	phone = strings.ReplaceAll(phone, "+", "")
-	phone = strings.ReplaceAll(phone, "-", "")
-	phone = strings.ReplaceAll(phone, "(", "")
-	phone = strings.ReplaceAll(phone, ")", "")
-	if !(len(phone) == 11 && (strings.HasPrefix(phone, "79") || strings.HasPrefix(phone, "89")) && digitsRE.MatchString(phone)) {
-		return "", false
+func (s *PhoneSms) phoneNumber() (remove bool, phone string, ok bool) {
+	phone = strings.TrimSpace(s.Sms)
+	remove = strings.HasPrefix(phone, "-")
+	phone, ok = normalizePhone(phone)
+	if !ok || !strings.HasPrefix(phone, "79") {
+		return false, "", false
 	}
-	return "7" + phone[1:], true
+	return remove, phone, true
 }
 
 func (s *PhoneSms) deviceID() (string, bool, error) {
@@ -991,6 +988,8 @@ func mattermostToken(cmd string) string {
 		return "zf6jfxwextyg8prjippciocdur"
 	case "/7_sms":
 		return "as7g3kxm5tfgxcro5z4wxdygxh"
+	case "/7_as_sms":
+		return "jne6w67xhidpdfh9itemcinhfa"
 	}
 	return ""
 }

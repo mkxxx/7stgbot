@@ -423,7 +423,7 @@ func (s *webSrv) handleMattermostAction(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		phone := mmUser.Phone
-		u, ok := s.gate.Phones[phone]
+		u, ok := s.gate.Phones()[phone]
 		if !ok {
 			s.gate.sendSystemNotification(fmt.Sprintf("mattermost: phone %s is not found in gate register", phone))
 			encoder.Encode(NewMattermostActionResponse(fmt.Sprintf("%s не найден в реестре. Отправить заявку можно так: /7_ask прошу внести в реестр шлагбаума уч. <номер участка> <ФИО>. Например: /7_gate прошу внести в реестр шлагбаума уч. 123 Иванов Иван Иванович", phone)))

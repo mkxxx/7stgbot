@@ -161,12 +161,12 @@ func main() {
 	var g tgsrv.Gate
 	g.CfgDir = cfgDir
 	g.Abort = abort
-	g.Phones = make(map[string]*tgsrv.PalESUser)
+	phones := make(map[string]*tgsrv.PalESUser)
 	usersFilePath := filepath.Join(cfgDir, "pales_users.csv")
-	readCsv(usersFilePath, palgateUserFunc(g.Phones))
+	readCsv(usersFilePath, palgateUserFunc(phones))
 	_, err = os.Stat(usersFilePath)
 	if err == nil {
-		logger.Infof("loaded %d users from %s", len(g.Phones), usersFilePath)
+		logger.Infof("loaded %d users from %s", len(phones), usersFilePath)
 	}
 	g.RestrictedPhones = make(map[string]bool)
 	readLines(filepath.Join(cfgDir, "gate-phones-restricted.txt"), func(s string, _ int) { g.RestrictedPhones[s] = true })
@@ -176,7 +176,7 @@ func main() {
 			g.PalESPortalUserToken.Store(s)
 		}
 	})
-	g.Init(&cfg, db, db2)
+	g.Init(phones, &cfg, db, db2)
 
 	ws := tgsrv.StartWebServer(cfg.Port, cfg.StaticDir, cfgDir, cfg.QR, cfg.Price, cfg.Coef, abort, pinger, &g, &cfg, cfgSub)
 

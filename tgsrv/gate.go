@@ -73,7 +73,7 @@ type GateCommandAndText struct {
 }
 
 type Gate struct {
-	Phones                 map[string]*PalESUser
+	phones                 atomic.Pointer[map[string]*PalESUser]
 	RestrictedPhones       map[string]bool
 	Cfg                    *config.Config
 	ProxyUrl               string
@@ -323,7 +323,8 @@ func PalesUserFromCsv(row []string, cols map[string]int) *PalESUser {
 	return u
 }
 
-func (g *Gate) Init(cfg *config.Config, db *sql.DB, db2 *gorm.DB) {
+func (g *Gate) Init(phones map[string]*PalESUser, cfg *config.Config, db *sql.DB, db2 *gorm.DB) {
+	g.phones.Store(&phones)
 	g.Cfg = cfg
 	g.ProxyUrl = cfg.ProxyUrl
 	g.PalesPortalUser = cfg.PalesPortalUser
@@ -507,6 +508,10 @@ func (s *OpenSchedule) period(p time.Time) int {
 	return s.minutes[len(s.minutes)-1]
 }
 
+func (g *Gate) Phones() map[string]*PalESUser {
+	return *g.phones.Load()
+}
+
 func (g *Gate) handlingCalls(abort chan struct{}) {
 	var gateTime time.Time
 Loop:
@@ -515,7 +520,7 @@ Loop:
 		case call := <-g.phoneCalls:
 			phone := strings.TrimPrefix(call.Phone, "+")
 			outPhone := phone
-			_, ok := g.Phones[phone]
+			_, ok := g.Phones()[phone]
 			if call.CalledNumber == g.GateOpenNumber {
 				if !ok {
 					ph := g.findRequestedGuestPhone(phone)
@@ -588,7 +593,7 @@ func (g *Gate) findRequestedGuestPhone(phone string) *RequestedGuestPhone {
 }
 
 func (g *Gate) allowedNow(phone string) bool {
-	u, ok := g.Phones[phone]
+	u, ok := g.Phones()[phone]
 	if !ok {
 		return false
 	}
@@ -597,7 +602,7 @@ func (g *Gate) allowedNow(phone string) bool {
 }
 
 func (g *Gate) allowedAllTime(phone string) bool {
-	u, ok := g.Phones[phone]
+	u, ok := g.Phones()[phone]
 	if !ok {
 		return false
 	}
@@ -606,7 +611,7 @@ func (g *Gate) allowedAllTime(phone string) bool {
 }
 
 func (g *Gate) userName(phone, defaultName string) string {
-	u, ok := g.Phones[phone]
+	u, ok := g.Phones()[phone]
 	if !ok {
 		return defaultName
 	}
@@ -636,7 +641,7 @@ Loop:
 				continue
 			}
 			name := phone
-			u, ok := g.Phones[phone]
+			u, ok := g.Phones()[phone]
 			allowed := false
 			if ok {
 				allowed = g.allowedAllTime(phone)
@@ -1326,7 +1331,7 @@ func (k *BLEGatekeeper) checkAndOpenBLETracking(bt *BLETracking, cfg *config.Con
 	if !ok {
 		return false
 	}
-	u, ok := g.Phones[phone]
+	u, ok := g.Phones()[phone]
 	if !ok {
 		return false
 	}
@@ -1544,7 +1549,7 @@ Loop:
 				if phone == "" {
 					continue
 				}
-				u, ok := g.Phones[phone]
+				u, ok := g.Phones()[phone]
 				if !ok {
 					continue
 				}
@@ -2083,7 +2088,7 @@ func (g *Gate) loadPalESLogs(timeout time.Duration) int {
 
 func (g *Gate) findPhoneByName(firstname, lastname string) string {
 	phone := ""
-	for p, u := range g.Phones {
+	for p, u := range g.Phones() {
 		if u.Firstname == firstname && u.Lastname == lastname {
 			if phone != "" {
 				return ""
@@ -2149,7 +2154,6 @@ func (g *Gate) loadPalesUsers() int {
 
 	req, err := http.NewRequestWithContext(ctx, "GET",
 		"https://portal.pal-es.com/api1/device/4G600215575/users?skip=0&limit=10000&filter=", nil)
-		"https://portal.pal-es.com/api1/device/4G600215575/users?skip=0&limit=100&filter=&excel=1"
 
 	if err != nil {
 		Logger.Errorf("%v", err)
@@ -2176,9 +2180,7 @@ func (g *Gate) loadPalesUsers() int {
 		return -1
 	}
 	Logger.Debugf("pal-es users %s, %d", result.Msg, len(result.Users.List))
-	for _, u := range result.Users.List {
-		g.Phones[u.Id] = u
-	}
+	g.updatePhones(result.Users.List)
 	var records [][]string
 	records = append(records, []string{
 		"Phone number", "First name", "Last name",
@@ -2208,6 +2210,18 @@ func (g *Gate) loadPalesUsers() int {
 	return resp.StatusCode
 }
 
+func (g *Gate) updatePhones(users []*PalESUser) {
+	oldPhones := g.Phones()
+	phones := make(map[string]*PalESUser, len(oldPhones))
+	for _, u := range oldPhones {
+		phones[u.Id] = u
+	}
+	for _, u := range users {
+		phones[u.Id] = u
+	}
+	g.phones.Store(&phones)
+}
+
 func If[T any](cond bool, a, b T) T {
 	if cond {
 		return a
@@ -2235,6 +2249,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 	if err == nil {
 		badKeys = s.ValueString()
 	}
+	phones := g.Phones()
 	switch {
 	case true:
 		if n <= 5 && strings.HasPrefix(c.Code, "0") {
@@ -2277,7 +2292,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 		}
 		if n >= 9 && n <= 11 {
 			if phone, ok := g.Cfg.MaskedPhones[c.Code]; ok {
-				if u, ok := g.Phones[phone]; ok {
+				if u, ok := phones[phone]; ok {
 					if g.allowedNow(phone) {
 						g.openGate(fmt.Sprintf("keypad %s", c.Code), "", true)
 						g.sendSystemNotification(fmt.Sprintf("OPENED by keypad code %s %s %s", c.Code, u.name(), time.Now().In(Location).Format("15:04:05")))
@@ -2304,7 +2319,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 				}
 				return Err403Forbidden
 			}
-			u, ok := g.Phones[phone]
+			u, ok := phones[phone]
 			if !ok {
 				g.sendSystemNotification(fmt.Sprintf("keypad code %s is valid totp code for %s, but phone is not found in gate register", c.Code, phone))
 				return Err403Forbidden
@@ -2335,13 +2350,13 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 		if n == 12 && (strings.HasPrefix(c.Code, "79") || strings.HasPrefix(c.Code, "89")) {
 			for i := 2; i < n; i++ {
 				phone := "7" + c.Code[1:i] + c.Code[i+1:n]
-				if _, ok := g.Phones[phone]; ok {
+				if _, ok := phones[phone]; ok {
 					return g.phoneAsCodeEntered(phone, c, true)
 				}
 			}
 		}
 		if n == 10 && (strings.HasPrefix(c.Code, "79") || strings.HasPrefix(c.Code, "89")) {
-			phone := findPhoneWithMissingDigit(g.Phones, c.Code)
+			phone := findPhoneWithMissingDigit(phones, c.Code)
 			if phone != "" {
 				return g.phoneAsCodeEntered(phone, c, true)
 			}
@@ -2376,7 +2391,7 @@ func (g *Gate) keypadCode(c KeypadCode) error {
 				}
 			}
 			if strings.HasPrefix(code, "79") && len(code) >= 7 {
-				phone := findPhoneWithFailingKeys(g.Phones, badKeys, code)
+				phone := findPhoneWithFailingKeys(phones, badKeys, code)
 				if phone != "" {
 					return g.phoneAsCodeEntered(phone, c, false)
 				}
@@ -2496,7 +2511,7 @@ func (g *Gate) phoneAsCodeEntered(phone string, c KeypadCode, smsIfNotFound bool
 			return nil
 		}
 	}
-	u, ok := g.Phones[phone]
+	u, ok := g.Phones()[phone]
 	if !ok {
 		g.sendSystemNotification(fmt.Sprintf("keypad code !OK %s . phone is not found in gate register", phone))
 		g.sendSMS(phone, "Ваш номер ввели на шлагбауме, не зарегистрирован в реестре. Обратитесь в правление.",

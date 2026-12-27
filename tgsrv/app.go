@@ -489,7 +489,7 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	phone = normalizePhoneInput(phone)[1:]
-	u, ok := b.g.Phones[phone]
+	u, ok := b.g.Phones()[phone]
 	if !ok {
 		http.Error(w, "Вы не зарегестрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
 		return

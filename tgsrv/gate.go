@@ -1915,7 +1915,7 @@ func (g *Gate) login(force bool) {
 		Logger.Errorf("pal-es login: %v", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, "POST", "https://portal.pal-es.com/api1/user/login1", bytes.NewBuffer(jsonData))
@@ -2149,6 +2149,7 @@ func (g *Gate) loadPalesUsers() int {
 
 	req, err := http.NewRequestWithContext(ctx, "GET",
 		"https://portal.pal-es.com/api1/device/4G600215575/users?skip=0&limit=10000&filter=", nil)
+		"https://portal.pal-es.com/api1/device/4G600215575/users?skip=0&limit=100&filter=&excel=1"
 
 	if err != nil {
 		Logger.Errorf("%v", err)

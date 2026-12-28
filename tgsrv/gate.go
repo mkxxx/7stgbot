@@ -2514,8 +2514,10 @@ func (g *Gate) phoneAsCodeEntered(phone string, c KeypadCode, smsIfNotFound bool
 	u, ok := g.Phones()[phone]
 	if !ok {
 		g.sendSystemNotification(fmt.Sprintf("keypad code !OK %s . phone is not found in gate register", phone))
-		g.sendSMS(phone, "Ваш номер ввели на шлагбауме, не зарегистрирован в реестре. Обратитесь в правление.",
-			time.Now().Add(24*time.Hour))
+		if strings.HasPrefix(phone, "79") {
+			g.sendSMS(phone, "Ваш номер ввели на шлагбауме, не зарегистрирован в реестре. Обратитесь в правление.",
+				time.Now().Add(24*time.Hour))
+		}
 		return Err403Forbidden
 	}
 	if !g.allowedNow(phone) {

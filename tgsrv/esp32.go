@@ -83,6 +83,15 @@ func (t *BLETracking) StringNow(now time.Time) string {
 			sb.WriteString(" ago)")
 		}
 	}
+	if t.DeviceID != "" {
+		sb.WriteString(" Device: ")
+		sb.WriteString(t.DeviceID)
+		sb.WriteString(" ")
+		sb.WriteString(t.DeviceTimeMin)
+		sb.WriteString(" ")
+		sb.WriteString(t.DeviceSign)
+	}
+
 	t.initRawData()
 	if t.RawData != nil {
 		sb.WriteString(" Raw[")

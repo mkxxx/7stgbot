@@ -185,7 +185,7 @@ func init() {
 
 func StartWebServer(port int, staticDir, dir string, QRElements map[string]string, price map[string]float64,
 	coef map[string]float64, abort chan struct{}, pinger *pingMonitor, g *Gate,
-	cfg *config.Config, cfgSub *config.ConfigSubscription) *webSrv {
+	cfg *config.Config, cfgSub *SimpleBroadcaster[*config.Config]) *webSrv {
 
 	webServer := newWebServer(port, staticDir, dir, QRElements, price, coef, pinger, abort, g, cfg, cfgSub)
 	webServer.start(port)
@@ -199,7 +199,7 @@ func StartWebServer(port int, staticDir, dir string, QRElements map[string]strin
 
 func newWebServer(port int, staticDir string, dir string, QRElements map[string]string,
 	price map[string]float64, coef map[string]float64, pinger *pingMonitor, abort chan struct{},
-	g *Gate, cfg *config.Config, cfgSub *config.ConfigSubscription) *webSrv {
+	g *Gate, cfg *config.Config, cfgSub *SimpleBroadcaster[*config.Config]) *webSrv {
 
 	ws := new(webSrv)
 	(&ws.priceHist).fromMap(price)
@@ -235,10 +235,10 @@ func newWebServer(port int, staticDir string, dir string, QRElements map[string]
 	topicEvents := make(chan string, 1)
 
 	ipReq := make(chan Pair[string, chan string], 4)
-	go g.palesLoginAndLoadLoop(abort, topicEvents, cfg, cfgSub.Subscribe())
+	go g.palesLoginAndLoadLoop(abort, topicEvents, cfg, cfgSub.Subscribe(), g.openedEvents.Subscribe())
 	go g.handlingCalls(abort)
 	go g.handlingSmses(abort)
-	go g.handlingBLETracking(abort, cfg, cfgSub.Subscribe(), ipReq)
+	go g.handlingBLETracking(abort, cfg, cfgSub.Subscribe(), ipReq, g.openedEvents.Subscribe())
 	go g.readingSMSesForSend(abort)
 	go g.handlingKeypadRequests(abort)
 	go g.sendingSystemNotification(abort)
@@ -679,7 +679,7 @@ func (s *webSrv) handleOpened(w http.ResponseWriter, r *http.Request) {
 		Logger.Debugf("%s  %q", r.URL.Path, string(bodyBytes))
 	}
 	w.WriteHeader(http.StatusOK)
-	s.gate.openedEvets <- openTime
+	s.gate.openedEvents.Send(openTime)
 }
 
 func (s *webSrv) handleSMS(w http.ResponseWriter, r *http.Request) {

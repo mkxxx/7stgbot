@@ -126,7 +126,7 @@ func main() {
 	}()
 
 	var cfg config.Config
-	cfgSub := &config.ConfigSubscription{}
+	cfgSub := tgsrv.NewSimpleBroadcaster[*config.Config](1)
 
 	info, err := os.Stat(cfgPath)
 	if err != nil {
@@ -211,9 +211,7 @@ func main() {
 						continue
 					}
 					logger.Infof("%q is reloaded", cfgPath)
-					for _, l := range cfgSub.Subscribers {
-						l <- cfg
-					}
+					cfgSub.Send(cfg)
 				}
 			}
 		}()

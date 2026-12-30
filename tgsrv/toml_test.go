@@ -2,6 +2,7 @@ package tgsrv
 
 import (
 	"7stgbot/config"
+	"context"
 	"testing"
 	"time"
 
@@ -94,6 +95,25 @@ OnTextName = "Relay_Turn_On"
 OffTextName = "Relay_Turn_Off"
 SwitchName = "Main%20Relay"
 
+[ReqTemplates]
+PALESLogsReq = """\
+curl --url 'https://portal.pal-es.com/api1/device/4G600215575/log?skip=0&limit=10&filter=&startDate=&endDate=&approved=&reasons=&rly=&type=' \
+  -H 'accept: application/json, text/plain, */*' \
+  -H 'accept-language: en-US,en;q=0.9,ru-RU;q=0.8,ru;q=0.7' \
+  -b 'consent-policy=%7B%22ess%22%3A1%2C%22func%22%3A1%2C%22anl%22%3A1%2C%22adv%22%3A1%2C%22dt3%22%3A1%2C%22ts%22%3A29493585%7D; _ga=GA1.1.2013323183.1769615148; _ga_M5P4HN0KW0=GS2.1.s1782399141$o6$g1$t1782399142$j59$l0$h0' \
+  -H 'priority: u=1, i' \
+  -H 'referer: https://portal.pal-es.com/p3/system/devices/devs/4G600215575?ti=1' \
+  -H 'sec-ch-ua: "Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"' \
+  -H 'sec-ch-ua-mobile: ?0' \
+  -H 'sec-ch-ua-platform: "macOS"' \
+  -H 'sec-fetch-dest: empty' \
+  -H 'sec-fetch-mode: cors' \
+  -H 'sec-fetch-site: same-origin' \
+  -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36' \
+  -H 'x-access-token: eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJleHAiOjE3OTg3MjA0MzE4NTUsImlkIjoibWs0cmVnQGdtYWlsLmNvbSIsImNpZCI6IkIwRDg3NkM2MjRCRjA2ODI2MkM1Iiwiaml0IjoiNGYxNTI5ZGEtOWViZC00NGYxLTlhMTItZTE2M2UyMjI3MDRmIiwiaiI6MSwiYSI6MSwicyI6MH0.T8Cr_tsB5BWQwMX0OJLTBtoBsoGUCHTzMfKwjBF7WLdpS6tq6TAIMKTOe84YBgXD6bmMGHemSobcvAz2mF5iiw' \
+  -H 'x-pal-p-t;' \
+  -H 'x-pal-portal: 2' \
+"""
 `
 
 func TestTOMLConfig(t *testing.T) {
@@ -230,5 +250,26 @@ func TestTOMLConfig2(t *testing.T) {
 		if want != got {
 			t.Errorf("got %v, want %v", got, want)
 		}
+	}
+}
+
+func TestTOMLConfig3(t *testing.T) {
+	var cfg config.Config
+	_, err := toml.Decode(tomlData, &cfg)
+	//    err := toml.Unmarshal([]byte(tomlData), &cfg)
+	if err != nil {
+		t.Fatalf("Ошибка парсинга TOML: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	strReq := cfg.ReqTemplates.PALESLogsReq
+	req, err := parseRequest(strReq, ctx)
+	if err != nil {
+		t.Fatalf("Ошибка парсинга TOML: %v", err)
+	}
+	got := req.Header.Get("x-access-token")
+	want := "eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJleHAiOjE3OTg3MjA0MzE4NTUsImlkIjoibWs0cmVnQGdtYWlsLmNvbSIsImNpZCI6IkIwRDg3NkM2MjRCRjA2ODI2MkM1Iiwiaml0IjoiNGYxNTI5ZGEtOWViZC00NGYxLTlhMTItZTE2M2UyMjI3MDRmIiwiaiI6MSwiYSI6MSwicyI6MH0.T8Cr_tsB5BWQwMX0OJLTBtoBsoGUCHTzMfKwjBF7WLdpS6tq6TAIMKTOe84YBgXD6bmMGHemSobcvAz2mF5iiw"
+	if want != got {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

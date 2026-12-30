@@ -78,6 +78,9 @@ type Config struct {
 		}
 		Headers map[string]string
 	}
+	ReqTemplates struct {
+		PALESLogsReq string
+	}
 }
 
 func (c *Config) GateRelayTextGetURL(name string) string {

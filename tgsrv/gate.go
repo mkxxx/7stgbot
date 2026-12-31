@@ -1165,7 +1165,7 @@ func (a *BLETrackingAggregator) sendSystemNotification(p []*BLETracking, send bo
 	var sb strings.Builder
 	for i, t := range a.tt {
 		if i != 0 {
-			sb.WriteString("\n")
+			sb.WriteString("\n\n")
 		}
 		sb.WriteString(t.StringNow(now))
 		if s, ok := a.g.Cfg.BTMacNames[t.MAC]; ok {

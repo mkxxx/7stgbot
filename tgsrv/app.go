@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc64"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,11 +33,17 @@ const (
 
 var (
 	webAuthnConfig *webauthn.WebAuthn
-	webauthnCtxDB  = make(map[string]*webauthn.SessionData) // Сессии WebAuthn: token -> data
 	mu             sync.Mutex
 	notDigitRE     = regexp.MustCompile(`[^0-9]`)
 	ipv4Regex      = regexp.MustCompile(`^(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.(25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)$`)
 )
+
+type webauthnEntry struct {
+	data      *webauthn.SessionData
+	createdAt time.Time
+}
+
+var webauthnCtxDB = make(map[string]webauthnEntry)
 
 type Pair[K, V any] struct {
 	Key   K
@@ -45,11 +51,23 @@ type Pair[K, V any] struct {
 }
 
 type ChatAuthorization struct {
-	token   string
-	phone   string
-	localIP string
-	realIP  string
-	mac     string
+	token        string
+	phone        string
+	localIP      string
+	realIP       string
+	mac          string
+	phoneByMAC   string
+	nameByMAC    string
+	hasOpenRight bool
+	deadline     time.Time
+}
+
+func (a *ChatAuthorization) hasTextRight() bool {
+	return a.hasOpenRight || strings.HasPrefix(a.realIP, "10.66.66.") || a.nameByMAC != ""
+}
+
+func (a *ChatAuthorization) validForMessage(now time.Time) bool {
+	return a.hasTextRight() || now.Before(a.deadline)
 }
 
 type WebUser struct {
@@ -100,13 +118,14 @@ func (u *WebUser) WebAuthnIcon() string                       { return "" }
 func (u *WebUser) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
 
 type ChatBroker struct {
-	newClient      chan Pair[chan Message, ChatAuthorization]
-	defClient      chan chan Message
+	newClient      chan Pair[chan Message, *ChatAuthorization]
+	delClient      chan chan Message
 	messages       chan Message
 	messageHistory []Message // Хранилище сообщений за последний час
 	g              *Gate
 	ipReq          chan Pair[string, chan string]
-	auth           chan ChatAuthorization
+	auth           chan Pair[string, string]
+	cam            chan Pair[string, string]
 }
 
 func RePath(h http.Handler, f func(r *http.Request) string) http.Handler {
@@ -129,13 +148,14 @@ func RePath(h http.Handler, f func(r *http.Request) string) http.Handler {
 
 func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq chan Pair[string, chan string]) {
 	br := &ChatBroker{
-		newClient:      make(chan Pair[chan Message, ChatAuthorization]),
-		defClient:      make(chan chan Message),
+		newClient:      make(chan Pair[chan Message, *ChatAuthorization]),
+		delClient:      make(chan chan Message),
 		messages:       make(chan Message),
 		messageHistory: make([]Message, 0),
 		g:              g,
 		ipReq:          ipReq,
-		auth:           make(chan ChatAuthorization),
+		auth:           make(chan Pair[string, string]),
+		cam:            make(chan Pair[string, string], 4),
 	}
 
 	fs := http.FileServer(http.Dir(staticDir))
@@ -158,8 +178,7 @@ func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq c
 	//mux.Handle("GET /gate/app/cam1/{filename...}", http.StripPrefix("/gate/app", RePath(noCacheFileServer,
 	mux.Handle("GET /gate/app/cam1.jpg", http.StripPrefix("/gate/app", RePath(noCacheFileServer,
 		func(r *http.Request) string {
-			_, _, authorized := br.getSessionInfo(r)
-			if authorized {
+			if br.cameraAccess(r) {
 				//return "/cam1.jpg"
 				return ""
 			}
@@ -270,11 +289,20 @@ func (b *ChatBroker) getSessionInfo(r *http.Request) (token string, phone string
 	return s.Token, s.Phone, ok
 }
 
+func (b *ChatBroker) cameraAccess(r *http.Request) bool {
+	token, phone, ok := b.getSessionInfo(r)
+	b.cam <- Pair[string, string]{token, phone}
+	return ok && b.g.allowedNow(strings.TrimPrefix(phone, "+"))
+}
+
 func (b *ChatBroker) handleSmsSend(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone string `json:"phone"`
 	}
-	if json.NewDecoder(r.Body).Decode(&req) != nil || req.Phone == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Phone == "" {
+		if err != nil {
+			Logger.Debugf("handle %s error: %v", r.URL, err)
+		}
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
@@ -295,9 +323,11 @@ func (b *ChatBroker) handleSmsSend(w http.ResponseWriter, r *http.Request) {
 }
 
 func generateSMSCode() string {
-	bb := make([]byte, 4)
-	rand.Read(bb)
-	return strconv.Itoa((int(bb[0]) + int(bb[1])<<8 + int(bb[2])<<16 + int(bb[3])<<24) % 10000)
+	n, err := rand.Int(rand.Reader, big.NewInt(10000))
+	if err != nil {
+		return fmt.Sprintf("%04d", time.Now().UnixNano()%10000)
+	}
+	return fmt.Sprintf("%04d", n.Int64())
 }
 
 func (b *ChatBroker) handleSmsVerify(w http.ResponseWriter, r *http.Request) {
@@ -310,7 +340,8 @@ func (b *ChatBroker) handleSmsVerify(w http.ResponseWriter, r *http.Request) {
 		Phone string `json:"phone"`
 		Code  string `json:"code"`
 	}
-	if json.NewDecoder(r.Body).Decode(&req) != nil {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, "Неверный код", http.StatusUnauthorized)
 		return
 	}
@@ -328,7 +359,7 @@ func (b *ChatBroker) handleSmsVerify(w http.ResponseWriter, r *http.Request) {
 	s := HTTPSession{Token: cookie.Value, Phone: normalizePhoneInput(phone)}
 	b.g.Entities.Insert(&s)
 	w.WriteHeader(http.StatusOK)
-	b.auth <- ChatAuthorization{token: s.Token, phone: s.Phone}
+	b.auth <- Pair[string, string]{s.Token, s.Phone}
 
 }
 
@@ -355,11 +386,12 @@ func (b *ChatBroker) handleRegisterBegin(w http.ResponseWriter, r *http.Request)
 	b.g.Entities.Load(&u)
 	options, sessionData, err := webAuthnConfig.BeginRegistration(&u)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	mu.Lock()
-	webauthnCtxDB["reg_"+token] = sessionData
+	webauthnCtxDB["reg_"+token] = webauthnEntry{data: sessionData, createdAt: time.Now()}
 	mu.Unlock()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -382,13 +414,15 @@ func (b *ChatBroker) handleRegisterFinish(w http.ResponseWriter, r *http.Request
 	}
 	parsedCredential, err := protocol.ParseCredentialCreationResponse(r)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	u := WebUser{Phone: phone}
 	exists, _ := b.g.Entities.Load(&u)
-	credential, err := webAuthnConfig.CreateCredential(&u, *sessionData, parsedCredential)
+	credential, err := webAuthnConfig.CreateCredential(&u, *sessionData.data, parsedCredential)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -403,14 +437,17 @@ func (b *ChatBroker) handleRegisterFinish(w http.ResponseWriter, r *http.Request
 	mu.Unlock()
 
 	w.WriteHeader(http.StatusOK)
-	b.auth <- ChatAuthorization{token: token, phone: phone}
+	b.auth <- Pair[string, string]{token, phone}
 }
 
 func (b *ChatBroker) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Phone string `json:"phone"`
 	}
-	if json.NewDecoder(r.Body).Decode(&req) != nil || req.Phone == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Phone == "" {
+		if err != nil {
+			Logger.Debugf("handle %s error: %v", r.URL, err)
+		}
 		http.Error(w, "Некорректный запрос. Укажите номер телефона.", http.StatusBadRequest)
 		return
 	}
@@ -422,12 +459,13 @@ func (b *ChatBroker) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
 	}
 	options, sessionData, err := webAuthnConfig.BeginLogin(&targetUser)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	loginStateKey := fmt.Sprintf("log_%d", time.Now().UnixNano())
 	mu.Lock()
-	webauthnCtxDB[loginStateKey] = sessionData
+	webauthnCtxDB[loginStateKey] = webauthnEntry{data: sessionData, createdAt: time.Now()}
 	mu.Unlock()
 
 	w.Header().Set("X-Login-State", loginStateKey)
@@ -453,18 +491,20 @@ func (b *ChatBroker) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	parsedCredential, err := protocol.ParseCredentialRequestResponse(r)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, "Ошибка парсинга ответа биометрии: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	targetUser := WebUser{Phone: string(sessionData.UserID)}
+	targetUser := WebUser{Phone: string(sessionData.data.UserID)}
 	exists, _ := b.g.Entities.Load(&targetUser)
 	if !exists {
 		http.Error(w, "Пользователь, привязавший этот ключ, больше не существует", http.StatusNotFound)
 		return
 	}
 	// Криптографически проверяем подпись устройства на основе открытого ключа пользователя
-	_, err = webAuthnConfig.ValidateLogin(&targetUser, *sessionData, parsedCredential)
+	_, err = webAuthnConfig.ValidateLogin(&targetUser, *sessionData.data, parsedCredential)
 	if err != nil {
+		Logger.Debugf("handle %s error: %v", r.URL, err)
 		http.Error(w, "Криптографическая проверка подписи провалена", http.StatusUnauthorized)
 		return
 	}
@@ -479,7 +519,7 @@ func (b *ChatBroker) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"status": "success", "phone": targetUser.Phone})
 
-	b.auth <- ChatAuthorization{token: s.Token, phone: s.Phone}
+	b.auth <- Pair[string, string]{s.Token, s.Phone}
 }
 
 func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
@@ -488,14 +528,23 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Доступ запрещен. Авторизуйтесь.", http.StatusForbidden)
 		return
 	}
-	phone = normalizePhoneInput(phone)[1:]
+	phone = strings.TrimPrefix(phone, "+")
 	u, ok := b.g.Phones()[phone]
 	if !ok {
-		http.Error(w, "Вы не зарегестрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
+		http.Error(w, "Вы не зарегистрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
 		return
 	}
 	if !b.g.allowedNow(phone) {
 		http.Error(w, "В данный момент у вас не прав на проезд.", http.StatusForbidden)
+		return
+	}
+	var payload struct {
+		TimeMilli int64 `json:"ts"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+		Logger.Errorf("webapp old version Open request: %v", err)
+	} else if time.Since(time.UnixMilli(payload.TimeMilli)).Abs() > time.Minute {
+		http.Error(w, "Запрос устарел или на телефоне сбито время", http.StatusRequestTimeout)
 		return
 	}
 	b.g.openGate(phone+" web app", "", true)
@@ -563,6 +612,7 @@ func generateUUID() string {
 type Message struct {
 	Token       string          `json:"-"`
 	Phone       string          `json:"-"`
+	ID          string          `json:"id"`
 	Name        string          `json:"name"`
 	Text        string          `json:"text"`
 	Time        time.Time       `json:"time"`
@@ -578,99 +628,89 @@ func (m *Message) isHistorical() bool {
 	return m.Kind != msgKindCliCnt && m.Kind != msgKindCam
 }
 
-type Authorized struct {
-	token    string
-	value    bool
-	deadline time.Time
-	active   bool
+type clientStream struct {
+	auth           *ChatAuthorization
+	tmpVar         bool
+	cameraCnt      int
+	lastCameraTime time.Time
 }
 
-func (a *Authorized) isActual(t time.Time) bool {
-	return a.value || t.Before(a.deadline)
+func (c *clientStream) camera() bool {
+	now := time.Now()
+	c.cameraCnt++
+	if c.cameraCnt == 1 {
+		c.lastCameraTime = now
+		return true
+	}
+	if now.Sub(c.lastCameraTime) >= 5*time.Minute {
+		c.lastCameraTime = now
+		return true
+	}
+	return false
 }
 
 // Запуск брокера в отдельной горутине (вызвать в func main)
 func (b *ChatBroker) run(abort chan struct{}) {
-	clients := make(map[chan Message]*Authorized)
-	auths := make(map[string]*Authorized)
+	clients := make(map[chan Message]*clientStream)
+	auths := make(map[string]*clientStream)
 	cleanupTicker := time.NewTicker(1 * time.Minute)
 	settingsTicker := time.NewTicker(time.Hour)
 	settingsListener := b.g.SettingsPubSub.subscribe()
 	bannedTokens := b.loadBannedTokens()
 	for {
 		select {
-		case p := <-b.newClient:
-			auth := &p.Value
+		case c := <-b.newClient:
+			auth := c.Value
+			cli := &clientStream{auth: auth}
 			token := auth.token
-			for ch, a := range clients {
-				if a.token == token {
-					delete(clients, ch)
-					close(ch)
-					sendClientsCounter(clients)
-				}
-			}
-			now := time.Now()
-			authorized := auth.phone != "" || auth.mac != "" ||
-				strings.HasPrefix(auth.realIP, "10.66.66.") ||
-				strings.HasPrefix(auth.localIP, "10.79.79.")
-
-			a := &Authorized{token: token, value: authorized}
-			if authorized {
-				a.deadline = now.Add(time.Hour)
-			}
-			clients[p.Key] = a
-			if a.value {
-				auths[token] = a
-			} else if a0, ok := auths[token]; ok {
-				a0.value = false
-				clients[p.Key] = a0
-				a = a0
-			} else {
-				auths[token] = a
-			}
+			clients[c.Key] = cli
+			// a0, ok0 := auths[token] prev
+			auths[token] = cli
+			hasOpenRight := auth.hasOpenRight
 			_, banned := bannedTokens[token]
-			if !banned && (a.value || now.Before(a.deadline)) {
+			if !banned && auth.hasTextRight() {
 				// При подключении нового клиента (или обновлении страницы)
 				// отправляем ему всю сохраненную историю за последний час
 				historyCopy := make([]Message, len(b.messageHistory))
 				copy(historyCopy, b.messageHistory)
 				go func(c chan Message) {
 					for _, msg := range historyCopy {
-						if msg.Kind == msgKindSys && !authorized {
+						if msg.Kind == msgKindSys && !hasOpenRight {
 							continue
 						}
 						msg.IsHistory = true
 						c <- msg
 					}
-				}(p.Key)
+				}(c.Key)
 			}
 			sendClientsCounter(clients)
 
-		case ch := <-b.defClient:
-			if a, ok := clients[ch]; ok {
+		case ch := <-b.delClient:
+			if _, ok := clients[ch]; ok {
 				delete(clients, ch)
 				close(ch)
-				if a.value {
-					a.value = false
-					a.deadline = time.Now().Add(time.Hour)
-				}
 				sendClientsCounter(clients)
 			}
 
 		case auth := <-b.auth:
-			if auth.phone != "" {
-				if a, ok := auths[auth.token]; ok {
-					a.value = true
+			token := auth.Key
+			phone := auth.Value
+			if phone != "" {
+				if c, ok := auths[token]; ok {
+					c.auth.phone = phone
+					if !c.auth.hasOpenRight {
+						c.auth.hasOpenRight = b.g.allowedNow(strings.TrimPrefix(phone, "+"))
+					}
 				}
 			}
 
 		case msg := <-b.messages:
 			if msg.Kind == msgKindCam {
-				fanoutMessage(clients, msg, func(a *Authorized) bool {
-					if !a.value {
+				fanoutMessage(clients, msg, func(p *clientStream) bool {
+					if !p.auth.hasOpenRight {
 						return false
 					}
-					if _, ok := bannedTokens[a.token]; ok {
+					if _, ok := bannedTokens[p.auth.token]; ok {
 						return false
 					}
 					return true
@@ -680,19 +720,19 @@ func (b *ChatBroker) run(abort chan struct{}) {
 			if msg.isHistorical() {
 				b.messageHistory = append(b.messageHistory, msg)
 			}
-			if a, ok := auths[msg.Token]; ok {
-				a.deadline = msg.Time.Add(time.Hour)
+			if c, ok := auths[msg.Token]; ok {
+				c.auth.deadline = msg.Time.Add(time.Hour)
 			}
 			_, banned := bannedTokens[msg.Token]
 			now := time.Now()
-			fanoutMessage(clients, msg, func(a *Authorized) bool {
+			fanoutMessage(clients, msg, func(p *clientStream) bool {
 				if banned {
-					return a.token == msg.Token
+					return p.auth.token == msg.Token
 				}
-				if !a.isActual(now) {
+				if !p.auth.validForMessage(now) {
 					return false
 				}
-				if _, ok := bannedTokens[a.token]; ok {
+				if _, ok := bannedTokens[p.auth.token]; ok {
 					return false
 				}
 				return true
@@ -713,11 +753,11 @@ func (b *ChatBroker) run(abort chan struct{}) {
 				Kind:      msgKindSys,
 			}
 			b.messageHistory = append(b.messageHistory, msg)
-			fanoutMessage(clients, msg, func(a *Authorized) bool {
-				if !a.value {
+			fanoutMessage(clients, msg, func(p *clientStream) bool {
+				if !p.auth.hasOpenRight {
 					return false
 				}
-				if _, ok := bannedTokens[a.token]; ok {
+				if _, ok := bannedTokens[p.auth.token]; ok {
 					return false
 				}
 				return true
@@ -733,17 +773,25 @@ func (b *ChatBroker) run(abort chan struct{}) {
 				}
 			}
 			b.messageHistory = validMessages
-			for _, a := range auths {
-				a.active = false
+			for _, c := range auths {
+				c.tmpVar = false
 			}
-			for _, a := range clients {
-				a.active = true
+			for _, c := range clients {
+				c.tmpVar = true
 			}
-			for t, a := range auths {
-				if !a.active && (a.value || now.After(a.deadline)) {
-					delete(auths, t)
+			for t, c := range auths {
+				if c.tmpVar {
+					continue
+				}
+				delete(auths, t)
+			}
+			mu.Lock()
+			for k, v := range webauthnCtxDB {
+				if now.Sub(v.createdAt) > 5*time.Minute {
+					delete(webauthnCtxDB, k)
 				}
 			}
+			mu.Unlock()
 
 		case key := <-settingsListener:
 			if !strings.HasPrefix(key, gate.BannedHTTPTokens) {
@@ -753,6 +801,15 @@ func (b *ChatBroker) run(abort chan struct{}) {
 
 		case <-settingsTicker.C:
 			bannedTokens = b.loadBannedTokens()
+
+		case p := <-b.cam:
+			token := p.Key
+			phone := p.Value
+			if c, ok := auths[token]; ok && c.camera() {
+				m := fmt.Sprintf("[web app] camera %s", phone)
+				b.g.sendSystemNotification(m)
+				Logger.Debugf(m)
+			}
 
 		case <-abort:
 			for ch := range clients {
@@ -776,7 +833,7 @@ func (b *ChatBroker) loadBannedTokens() map[string]bool {
 	return res
 }
 
-func fanoutMessage(clients map[chan Message]*Authorized, msg Message, f func(a *Authorized) bool) {
+func fanoutMessage(clients map[chan Message]*clientStream, msg Message, f func(a *clientStream) bool) {
 	for ch, a := range clients {
 		if f(a) {
 			select {
@@ -787,9 +844,9 @@ func fanoutMessage(clients map[chan Message]*Authorized, msg Message, f func(a *
 	}
 }
 
-func sendClientsCounter(clients map[chan Message]*Authorized) {
+func sendClientsCounter(clients map[chan Message]*clientStream) {
 	msg := Message{Kind: msgKindCliCnt, Text: fmt.Sprintf("%d", len(clients))}
-	fanoutMessage(clients, msg, func(a *Authorized) bool { return true })
+	fanoutMessage(clients, msg, func(a *clientStream) bool { return true })
 }
 
 func (b *ChatBroker) handleChatSend(w http.ResponseWriter, r *http.Request) {
@@ -797,7 +854,10 @@ func (b *ChatBroker) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Text string `json:"text"`
 	}
-	if json.NewDecoder(r.Body).Decode(&req) != nil || req.Text == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Text == "" {
+		if err != nil {
+			Logger.Errorf("handle %s error: %v", r.URL, err)
+		}
 		http.Error(w, "Пустое сообщение", http.StatusBadRequest)
 		return
 	}
@@ -808,6 +868,7 @@ func (b *ChatBroker) handleChatSend(w http.ResponseWriter, r *http.Request) {
 	mac := b.getClientMAC(ip)
 	now := time.Now()
 	msg := Message{
+		ID:         generateUUID(),
 		Token:      token,
 		Phone:      phone,
 		authorized: authorized,
@@ -847,20 +908,32 @@ func (b *ChatBroker) handleChatStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Transfer-Encoding", "chunked")
 	w.Header().Set("X-Accel-Buffering", "no")
 
-	ip := ""
 	localIP := r.URL.Query().Get("local_ip")
 	realIP := getClientIP(r)
+	mac := ""
+	phoneByMAC := ""
+	nameByMAC := ""
+	hasOpenRight := false
 	if IsValidIPv4(localIP) {
-		ip = localIP
+		mac = b.getClientMAC(localIP)
 	} else {
 		localIP = ""
-		ip = realIP
 	}
-	mac := b.getClientMAC(ip)
-
+	if mac != "" {
+		phoneByMAC = b.g.Cfg.WiFiMACAutoOpenGate[mac]
+		nameByMAC = b.g.Cfg.WiFiMacNames[mac]
+	}
+	if currentPhone != "" {
+		hasOpenRight = b.g.allowedNow(strings.TrimPrefix(currentPhone, "+"))
+	}
+	if !hasOpenRight && phoneByMAC != "" {
+		hasOpenRight = b.g.allowedNow(strings.TrimPrefix(phoneByMAC, "+"))
+	}
 	messageChan := make(chan Message, 128)
-	b.newClient <- Pair[chan Message, ChatAuthorization]{messageChan,
-		ChatAuthorization{token: token, phone: currentPhone, localIP: localIP, realIP: realIP, mac: mac}}
+	b.newClient <- Pair[chan Message, *ChatAuthorization]{messageChan,
+		&ChatAuthorization{token: token, phone: currentPhone, localIP: localIP, realIP: realIP, mac: mac,
+			phoneByMAC: phoneByMAC, nameByMAC: nameByMAC, hasOpenRight: hasOpenRight,
+			deadline: time.Now().Add(time.Hour)}}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -930,7 +1003,7 @@ Loop:
 			return
 		}
 	}
-	b.defClient <- messageChan
+	b.delClient <- messageChan
 }
 
 func getClientIP(r *http.Request) string {

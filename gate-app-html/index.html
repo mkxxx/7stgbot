@@ -189,16 +189,19 @@
         status.className = isError ? 'error-text' : 'success-text';
     }
 
-    // Автоматическая проверка при загрузке страницы
     window.addEventListener('load', async () => {
-        initChat();
+        startStream();
 
-        const res = await fetch('/check-session');
-        if (res.ok) {
-            const data = await res.json();
-            document.getElementById('gateUserIdent').innerText = `Пользователь: ${data.phone}`;
-            changeStep('stepGate');
-            return;
+        try {
+            const res = await fetch('/check-session');
+            if (res.ok) {
+                const data = await res.json();
+                document.getElementById('gateUserIdent').innerText = `Пользователь: ${data.phone}`;
+                changeStep('stepGate');
+                return;
+            }
+        } catch (e) {
+            console.error('Ошибка проверки сессии:', e);
         }
 
         const savedPhone = localStorage.getItem('gate_saved_phone');
@@ -353,9 +356,10 @@
         try {
             const res = await fetch('/open', {
                 method: 'POST',
-                headers: { 'X-Client-Local-IP': localIP }
+                headers: { 'Content-Type': 'application/json', 'X-Client-Local-IP': localIP },
+                body: JSON.stringify({ ts: Date.now() })
             });
-            
+
             if (res.ok) {
                 gateStatus.innerText = '🟢 Шлагбаум открывается!';
                 gateStatus.className = 'gate-opening';
@@ -388,7 +392,7 @@
 
     function refreshCameraImage() {
         const img = document.getElementById('gateCameraImg');
-        if (img && !img.classList.contains('hidden')) {
+        if (img && isCameraOverlayOpen) {
             const randomAntiCache = Math.random().toString(36).substring(2, 15)           
             // Присваиваем новый URL. Браузер будет обязан скачать файл заново с сервера
             //img.src = `cam1/${randomAntiCache}.jpg`;
@@ -448,9 +452,11 @@
     });
 
     function showInstallBanner() {
+        if (document.getElementById('pwaInstallBtn')) return;
         // Создаем аккуратную кнопку-подсказку на экране шлагбаума
         const gateStep = document.getElementById('stepGate');
         const installBtn = document.createElement('button');
+        installBtn.id = 'pwaInstallBtn';
         installBtn.className = 'btn-outline';
         installBtn.style.borderColor = '#007bff';
         installBtn.innerText = '📲 Добавить иконку на рабочий стол';
@@ -467,45 +473,43 @@
         gateStep.insertBefore(installBtn, gateStep.lastElementChild);
     }
 
-    async function initChat() {
-        let localIP = "unknown";
+    let isChatConnecting = false;
+
+    async function startStream() {
+        if (isChatConnecting) return;
+        if (eventSource && (eventSource.readyState === 0 || eventSource.readyState === 1)) return;
+
+        isChatConnecting = true;
         try {
-            localIP = await getLocalIP();
-        } catch(e) {
-            console.error("Не удалось получить локальный IP:", e);
-        }
-        if (eventSource && (eventSource.readyState === 0 || eventSource.readyState === 1)) {
-            console.log("⚠️ Запрос на подключение проигнорирован: поток чата уже активен.");
-            return;
-        }
-        // Если сокет был в состоянии ошибки, закрываем его
-        if (eventSource) {
-            eventSource.close();
-            eventSource = null;
-        }
-        eventSource = new EventSource(`/chat/stream?local_ip=${encodeURIComponent(localIP)}`);
-        
-        eventSource.onmessage = function(event) {
-            const msg = JSON.parse(event.data);
+            const ip = await getLocalIP().catch(() => "unknown");
+            if (eventSource) eventSource.close();
+            eventSource = new EventSource(`/chat/stream?local_ip=${encodeURIComponent(ip)}`);
 
-            if (msg.kind === "cam") {
-                if (isCameraOverlayOpen) {
-                    refreshCameraImage();
+            eventSource.onmessage = function(event) {
+                const msg = JSON.parse(event.data);
+
+                if (msg.kind === "cam") {
+                    if (isCameraOverlayOpen) {
+                        refreshCameraImage();
+                    }
+                    return;
+                }            
+                if (msg.kind === "cli_cnt") {
+                    document.getElementById('onlineCounter').innerText = `● в сети: ${msg.text}`;
+                    return;
                 }
-                return;
-            }            
-            if (msg.kind === "cli_cnt") {
-                document.getElementById('onlineCounter').innerText = `● в сети: ${msg.text}`;
-                return;
-            }
-            playNotification(msg);
-            appendMessage(msg);
-        };
+                playNotification(msg);
+                appendMessage(msg);
+            };
 
-        eventSource.onerror = function() {
-            console.log("⚠️ Сетевой сбой. EventSource автоматически пытается восстановить связь...");
-            document.getElementById('onlineCounter').innerText = `● в сети: 0`;
-        };
+            eventSource.onerror = function() {
+                console.log("⚠️ Сетевой сбой. EventSource автоматически пытается восстановить связь...");
+                document.getElementById('onlineCounter').innerText = `● в сети: 0`;
+            };   
+
+        } finally {
+            isChatConnecting = false;
+        }
     }
 
     // разблокировка звука
@@ -524,13 +528,11 @@
     // Способ 1: Отслеживание фонового режима вкладки (когда крышку открывают, вкладка становится visible)
     // Обновите этот блок в index.html
     document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') {
-            // Перезапускаем чат ТОЛЬКО если старый сокет реально закрылся или отсутствует
-            if (!eventSource || eventSource.readyState === 2) {
-                console.log("Вкладка стала видимой, сокет мертв. Восстанавливаем чат...");
-                document.getElementById('chatMessages').innerHTML = '';
-                initChat();
-            }
+        // Перезапускаем чат ТОЛЬКО если старый сокет реально закрылся или отсутствует
+        if (document.visibilityState === 'visible' && (!eventSource || eventSource.readyState === 2)) {
+            console.log("Вкладка стала видимой, сокет мертв. Восстанавливаем чат...");
+            document.getElementById('chatMessages').innerHTML = '';
+            startStream();
         }
     });
 
@@ -541,10 +543,11 @@
     let lastHeartbeat = Date.now();
     setInterval(() => {
         const now = Date.now();
-        if (now - lastHeartbeat > 8000) { // Если прошло более 8 секунд вместо 2 — ноутбук спал
+        // Если прошло более 30 секунд вместо 2 — ноутбук спал
+        if (now - lastHeartbeat > 30000 && (!eventSource || eventSource.readyState === 2)) {
             console.log("Обнаружен выход из режима сна операционной системы. Перезапуск...");
             document.getElementById('chatMessages').innerHTML = '';
-            initChat();
+            startStream();
         }
         lastHeartbeat = now;
     }, 2000);
@@ -554,8 +557,8 @@
         const container = document.getElementById('chatMessages');
         
         // Защита от дубликатов при переподключениях
-        const msgId = `msg-${msg.name}-${msg.time}-${btoa(unescape(encodeURIComponent(msg.text))).slice(0,10)}`;
-        if (document.getElementById(msgId)) return; 
+        const msgId = msg.id ? `msg-${msg.id}` : `msg-${msg.time}-${msg.name}`;
+        if (document.getElementById(msgId)) return;
 
         const bubble = document.createElement('div');
         bubble.id = msgId;

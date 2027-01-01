@@ -126,6 +126,7 @@ type ChatBroker struct {
 	ipReq          chan Pair[string, chan string]
 	auth           chan Pair[string, string]
 	cam            chan Pair[string, string]
+	phoneByMac     chan Pair[string, chan string]
 }
 
 func RePath(h http.Handler, f func(r *http.Request) string) http.Handler {
@@ -156,6 +157,7 @@ func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq c
 		ipReq:          ipReq,
 		auth:           make(chan Pair[string, string]),
 		cam:            make(chan Pair[string, string], 4),
+		phoneByMac:     make(chan Pair[string, chan string]),
 	}
 
 	fs := http.FileServer(http.Dir(staticDir))
@@ -523,19 +525,35 @@ func (b *ChatBroker) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
-	_, phone, authorized := b.getSessionInfo(r)
-	if !authorized {
-		http.Error(w, "Доступ запрещен. Авторизуйтесь.", http.StatusForbidden)
-		return
+	token, phone, authorized := b.getSessionInfo(r)
+	switch {
+	case true:
+		if !authorized {
+			var ok bool
+			if phone, ok = b.allowedByPhoneByMac(token); !ok {
+				http.Error(w, "Доступ запрещен. Авторизуйтесь.", http.StatusForbidden)
+				return
+			}
+			break
+		}
+		phone = strings.TrimPrefix(phone, "+")
+		ok := b.g.allowedNow(phone)
+		if !ok {
+			phone, ok = b.allowedByPhoneByMac(token)
+		}
+		if !ok {
+			if _, ok := b.g.Phones()[phone]; ok {
+				http.Error(w, "В данный момент у вас не прав на проезд.", http.StatusForbidden)
+			} else {
+				http.Error(w, "Вы не зарегистрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
+			}
+			return
+		}
 	}
-	phone = strings.TrimPrefix(phone, "+")
 	u, ok := b.g.Phones()[phone]
 	if !ok {
-		http.Error(w, "Вы не зарегистрированы в реестре шлагбаума. Обратитесь в правление.", http.StatusForbidden)
-		return
-	}
-	if !b.g.allowedNow(phone) {
-		http.Error(w, "В данный момент у вас не прав на проезд.", http.StatusForbidden)
+		http.Error(w, "", http.StatusForbidden)
+		Logger.Errorf("assertion error. unreachable code")
 		return
 	}
 	var payload struct {
@@ -564,6 +582,13 @@ func (b *ChatBroker) handleGateOpen(w http.ResponseWriter, r *http.Request) {
 	b.g.gateEvents <- ev
 	b.g.sendUserNotification(ev.Text)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (b *ChatBroker) allowedByPhoneByMac(token string) (phone string, ok bool) {
+	res := make(chan string)
+	b.phoneByMac <- Pair[string, chan string]{token, res}
+	phone = <-res
+	return phone, b.g.allowedNow(phone)
 }
 
 func normalizePhoneInput(phone string) string {

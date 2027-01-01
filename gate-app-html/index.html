@@ -190,7 +190,7 @@
     }
 
     window.addEventListener('load', async () => {
-        startStream();
+        setTimeout(startStream, 300);
 
         try {
             const res = await fetch('/check-session');
@@ -214,6 +214,13 @@
         }
     });
 
+    window.addEventListener('pagehide', () => {
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
+        }
+    });
+    
     async function sendPhone() {
         userPhone = document.getElementById('phoneInput').value.trim();
         if (userPhone.length < 10) return showStatus('Введите корректный номер', true);
@@ -647,7 +654,8 @@
 <!-- Полноэкранный просмотр файла cam1.jpg -->
 <div id="gateCameraOverlay" class="gate-overlay hidden">
     <button class="close-gate-btn" onclick="closeGateCamera()">&times;</button>
-    <img id="gateCameraImg" src="cam1.jpg" alt="Камера Шлагбаума">
+    <img id="gateCameraImg" alt="Камера Шлагбаума">
 </div>
+
 </body>
 </html>

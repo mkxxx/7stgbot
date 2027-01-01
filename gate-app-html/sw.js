@@ -1,7 +1,5 @@
-// sw.js
 const CACHE_NAME = 'gate-v1';
 
-// Простейшая установка сервис-воркера
 self.addEventListener('install', (event) => {
     self.skipWaiting();
 });
@@ -10,7 +8,16 @@ self.addEventListener('activate', (event) => {
     event.waitUntil(self.clients.claim());
 });
 
-// Перехват запросов (необходим для работы PWA)
 self.addEventListener('fetch', (event) => {
+    // Не перехватываем SSE-поток, POST-запросы и API
+    if (
+        event.request.method !== 'GET' ||
+        event.request.headers.get('accept')?.includes('text/event-stream') ||
+        event.request.url.includes('/chat/') ||
+        event.request.url.includes('/cam1.jpg')
+    ) {
+        return;
+    }
+
     event.respondWith(fetch(event.request));
 });

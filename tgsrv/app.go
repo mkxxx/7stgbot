@@ -127,6 +127,7 @@ type ChatBroker struct {
 	auth           chan Pair[string, string]
 	cam            chan Pair[string, string]
 	phoneByMac     chan Pair[string, chan string]
+	cameraFile     <-chan string
 }
 
 func RePath(h http.Handler, f func(r *http.Request) string) http.Handler {
@@ -147,7 +148,9 @@ func RePath(h http.Handler, f func(r *http.Request) string) http.Handler {
 	})
 }
 
-func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq chan Pair[string, chan string]) {
+func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq chan Pair[string, chan string],
+	cameraFile <-chan string) {
+
 	br := &ChatBroker{
 		newClient:      make(chan Pair[chan Message, *ChatAuthorization]),
 		delClient:      make(chan chan Message),
@@ -158,6 +161,7 @@ func (g *Gate) RegisterGateAppHTTP(mux *http.ServeMux, staticDir string, ipReq c
 		auth:           make(chan Pair[string, string]),
 		cam:            make(chan Pair[string, string], 4),
 		phoneByMac:     make(chan Pair[string, chan string]),
+		cameraFile:     cameraFile,
 	}
 
 	fs := http.FileServer(http.Dir(staticDir))
@@ -755,6 +759,18 @@ func (b *ChatBroker) run(abort chan struct{}) {
 					return p.auth.token == msg.Token
 				}
 				if !p.auth.validForMessage(now) {
+					return false
+				}
+				if _, ok := bannedTokens[p.auth.token]; ok {
+					return false
+				}
+				return true
+			})
+
+		case filename := <-b.cameraFile:
+			msg := Message{Kind: msgKindCam, Text: filename}
+			fanoutMessage(clients, msg, func(p *clientStream) bool {
+				if !p.auth.hasOpenRight {
 					return false
 				}
 				if _, ok := bannedTokens[p.auth.token]; ok {

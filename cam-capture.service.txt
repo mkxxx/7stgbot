@@ -1,0 +1,53 @@
+sudo nano /etc/systemd/system/cam-capture.service
+sudo systemctl enable cam-capture
+sudo systemctl restart cam-capture
+sudo systemctl start cam-capture
+sudo systemctl status cam-capture
+
+
+
+#!/bin/bash
+
+while true; do
+  # Генерируем имя файла с наносекундами (например, 1735828860123456789.jpg)
+  FILENAME="$(date +%s%N).jpg"
+  TMP_FILE="tmp_cam1.jpg"
+
+  find /var/www/f.7slavka.ru -maxdepth 1 -name "[0-9]*.jpg" -mmin +60 -delete
+
+  # Сохраняем во временный файл
+  timeout 15 ffmpeg -y -loglevel error -rtsp_transport tcp -i "rtsp://admin:Unforget1@gate-cam1:554/1/1" -vframes 1 >
+
+  # Если кадр успешно снят (код возврата 0 и файл не пустой)
+  if [ $? -eq 0 ] && [ -s "$TMP_FILE" ]; then
+    mv "$TMP_FILE" /var/www/f.7slavka.ru/"$FILENAME"
+    rsync /var/www/f.7slavka.ru/"$FILENAME" mk@vdsina:work/7stgbot/gate-app-html/cam1.jpg
+
+    # Повторяем запрос, пока HTTP-статус не станет 200
+    until [ "$(curl -s -o /dev/null -w "%{http_code}" -G "https://7slavka.ru/gate/cameradelay" --data-urlencode "fil>
+      sleep 1
+    done
+  else
+    # Пауза перед повтором, если ffmpeg не смог забрать кадр
+    sleep 1
+  fi
+done
+
+
+
+[Unit]
+Description=FFmpeg Timeout Camera Frame Capture and Upload Service
+After=network.target
+
+[Service]
+Type=simple
+User=m
+WorkingDirectory=/home/m/work/cam-capture
+Environment=USER=m HOME=/home/m PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/m/work/cam-capture/cam-capture.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+

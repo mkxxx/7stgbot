@@ -269,6 +269,7 @@ func newWebServer(port int, staticDir string, dir string, QRElements map[string]
 	mux.HandleFunc("/gate/opened", ws.handleOpened)
 	mux.HandleFunc("/gate/keypad", ws.handleKeypad)
 	mux.HandleFunc("/gate/espping", ws.handleESPPing)
+	mux.HandleFunc("/gate/cameradelay", ws.handleCameraDelay)
 	mux.HandleFunc("/gate/automate/call", ws.handleAutomateCall)
 	mux.HandleFunc("/gate/automate/sms", ws.handleAutomateSMS)
 	mux.HandleFunc("/gate/mm/cmd", ws.handleMattermostCommand)
@@ -276,7 +277,9 @@ func newWebServer(port int, staticDir string, dir string, QRElements map[string]
 	mux.HandleFunc("/totp/{secret}", ws.handleTOTP)
 	mux.HandleFunc("/", ws.handle)
 
-	g.RegisterGateAppHTTP(mux, cfg.StaticGateAppDir, ipReq)
+	ws.cameraFile = make(chan string, 1)
+
+	g.RegisterGateAppHTTP(mux, cfg.StaticGateAppDir, ipReq, ws.cameraFile)
 
 	ws.httpServer = &http.Server{Addr: fmt.Sprintf(":%d", port), Handler: TrimSlashMiddleware(mux)}
 	return ws
@@ -367,6 +370,7 @@ type webSrv struct {
 	pinger        *pingMonitor
 	registry      atomic.Value
 	gate          *Gate
+	cameraFile    chan string
 	abort         chan struct{}
 }
 
@@ -565,6 +569,21 @@ func (s *webSrv) handleAutomateCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+func (s *webSrv) handleCameraDelay(w http.ResponseWriter, r *http.Request) {
+	filename := r.URL.Query().Get("file")
+	if filename == "" {
+		Logger.Debugf("missing file parameter %s", r.URL)
+	} else if strings.HasSuffix(filename, ".jpg") && digitsRE.MatchString(filename[:len(filename)-4]) {
+		Logger.Debugf("file parameter expected like '[0-9]+\\.jpg' %s: %s", r.URL, filename)
+	} else {
+		select {
+		case s.cameraFile <- fmt.Sprintf("https://f.7slavka.ru/%s", filename):
+		default:
+		}
+	}
+	time.Sleep(4 * time.Second)
 }
 
 func (s *webSrv) handleKeypad(w http.ResponseWriter, r *http.Request) {

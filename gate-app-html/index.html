@@ -396,17 +396,16 @@
 
     let cameraInterval = null;
     const CAMERA_REFRESH_MS = 2000; // Интервал обновления (2 секунды)
+    let latestCameraImgFrameUrl = '';
 
-    function refreshCameraImage() {
+    function updateCamFrame(url) {
+        if (!url) return;
+        latestCameraImgFrameUrl = url;
         const img = document.getElementById('gateCameraImg');
         if (img && isCameraOverlayOpen) {
-            const randomAntiCache = Math.random().toString(36).substring(2, 15)           
-            // Присваиваем новый URL. Браузер будет обязан скачать файл заново с сервера
-            //img.src = `cam1/${randomAntiCache}.jpg`;
-            img.src = `cam1.jpg?nocache=${randomAntiCache}`;
+            img.src = url;
         }
     }
-
 
     function openGateCamera() {
         const overlay = document.getElementById('gateCameraOverlay');
@@ -423,7 +422,7 @@
             img.classList.remove('hidden');
             
             isCameraOverlayOpen = true; // Включаем флаг для fsnotify
-            refreshCameraImage();       // Загружаем первый кадр
+            updateCamFrame(latestCameraImgFrameUrl);       // Загружаем первый кадр
         } else {
             img.classList.add('hidden');
             isCameraOverlayOpen = false;
@@ -497,7 +496,7 @@
 
                 if (msg.kind === "cam") {
                     if (isCameraOverlayOpen) {
-                        refreshCameraImage();
+                        updateCamFrame(msg.text);
                     }
                     return;
                 }            
